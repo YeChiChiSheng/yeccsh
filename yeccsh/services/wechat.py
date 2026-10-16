@@ -24,12 +24,15 @@ _IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
 # 轮询连续失败多少次后判定为「异常」
 _FAILURE_THRESHOLD = 5
 
+_MODULE_CANDIDATES = ("wxautox4", "wxauto4", "wxauto")
+
 
 class WeChatService:
     def __init__(self, config: Config):
         self.config = config
         self._wx = None
         self._module = None
+        self._module_checked = False
         self._knowledge = None
         self._listening = False
         self._thread: threading.Thread | None = None
@@ -37,6 +40,7 @@ class WeChatService:
         self._last_error = ""
         self._failures = 0
         self._last_message_at = ""
+        self._lock = threading.RLock()
 
     # ---- 基础状态 -------------------------------------------------------
     def set_knowledge(self, knowledge) -> None:
@@ -47,19 +51,36 @@ class WeChatService:
         return self._listening
 
     def installed(self) -> bool:
+        """是否装了 wxauto。探测结果（含失败）会被缓存，避免 UI 定时刷新时反复重新导入。"""
         if self._module is not None:
             return True
-        for name in ("wxautox4", "wxauto4", "wxauto"):
+        if self._module_checked:
+            return False
+        for name in _MODULE_CANDIDATES:
             try:
                 self._module = __import__(name, fromlist=["WeChat"])
                 log.info("已加载微信接入模块：%s", name)
+                self._module_checked = True
                 return True
             except ImportError:
                 continue
             except Exception as exc:
                 log.warning("导入 %s 失败：%s", name, exc)
                 continue
+        self._module_checked = True
+        log.info("未检测到 wxauto 模块（pip install wxauto4 / wxautox4）")
         return False
+
+    def recheck_installed(self) -> bool:
+        """装完 wxauto 后不必重启：清掉探测缓存重新检查。"""
+        with self._lock:
+            self._module = None
+            self._module_checked = False
+        return self.installed()
+
+    def installed_checked(self) -> bool:
+        """是否已经探测过 wxauto（界面据此决定是显示「检测中」还是结果）。"""
+        return self._module_checked or self._module is not None
 
     def enabled(self) -> bool:
         return bool(self.config.section("wechat").get("enabled", False))
@@ -85,18 +106,19 @@ class WeChatService:
             self._last_error = "未安装 wxauto（pip install wxauto4）"
             log.error("%s", self._last_error)
             return False
-        if self._wx is None:
-            cls = self._module.WeChat
-            try:
+        with self._lock:
+            if self._wx is None:
+                cls = self._module.WeChat
                 try:
-                    self._wx = cls(ads=False)
-                except TypeError:
-                    self._wx = cls()
-                log.info("微信客户端已连接")
-            except Exception as exc:
-                self._last_error = str(exc)
-                log.warning("连接微信失败：%s", exc)
-                return False
+                    try:
+                        self._wx = cls(ads=False)
+                    except TypeError:
+                        self._wx = cls()
+                    log.info("微信客户端已连接")
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    log.warning("连接微信失败：%s", exc)
+                    return False
         return True
 
     # ---- 联系人 ---------------------------------------------------------
@@ -159,6 +181,7 @@ class WeChatService:
 
     # ---- 消息 -----------------------------------------------------------
     def get_new_messages(self, limit: int = 50) -> list[dict]:
+        """兜底拉取（仅在没有 GetNextNewMessage 的版本上用）。取最新的 limit 条。"""
         if not self.installed():
             return []
         if not self._wx and not self.start():
@@ -172,72 +195,115 @@ class WeChatService:
                         break
                     messages.append(self._normalize_message(raw))
             elif hasattr(self._wx, "GetAllMessage"):
-                for raw in (self._wx.GetAllMessage() or []):
+                history = list(self._wx.GetAllMessage() or [])
+                # 新消息在列表尾部，必须取尾部；取头部会永远读不到新消息
+                for raw in history[-limit:]:
                     messages.append(self._normalize_message(raw))
-                    if len(messages) >= limit:
-                        break
         except Exception as exc:
             log.warning("拉取微信消息失败：%s", exc)
         return messages
+
+    @staticmethod
+    def _content_kind(raw, raw_type: str) -> str:
+        """按消息对象类名判定内容类型（wxauto 的 .type 是发送方类型，不是内容类型）。"""
+        cls = type(raw).__name__.lower()
+        for key, kind in (("image", "image"), ("file", "file"), ("document", "file"),
+                          ("video", "video"), ("voice", "voice"), ("audio", "voice"),
+                          ("location", "location"), ("merge", "file"), ("quote", "quote")):
+            if key in cls:
+                return kind
+        if "recall" in cls:
+            return "recall"
+        if "sys" in cls:
+            return "system"
+        if "time" in cls:
+            return "time"
+        return "text"
 
     def _normalize_message(self, raw) -> dict:
         if isinstance(raw, dict):
             return raw
         sender = getattr(raw, "sender", "") or ""
         content = getattr(raw, "content", "") or ""
-        mtype = getattr(raw, "type", "") or "chat"
+        raw_type = str(getattr(raw, "type", "") or "")
         if not isinstance(content, str):
             content = str(content)
         cls_name = type(raw).__name__
         direction = "out" if "Self" in cls_name else "in"
-        return {"sender": sender, "content": content, "type": mtype,
-                "direction": direction, "_obj": raw}
+        return {
+            "sender": sender,
+            "content": content,
+            "type": self._content_kind(raw, raw_type),
+            "sender_type": raw_type,
+            "direction": direction,
+            "_obj": raw,
+        }
 
     # ---- 监听 -----------------------------------------------------------
     def start_listening(self, on_message=None) -> bool:
-        if self._listening:
-            return True
-        if not self._wx and not self.start():
-            raise RuntimeError(self._last_error or "微信未登录")
-        self._on_message = on_message
-        self._listening = True
-        self._failures = 0
+        with self._lock:
+            if self._listening:
+                return True
+            if self._thread is not None and self._thread.is_alive():
+                self._last_error = "上一次监听线程仍未退出，请稍后再试"
+                log.warning("%s", self._last_error)
+                return False
+            if not self._wx and not self.start():
+                raise RuntimeError(self._last_error or "微信未登录")
+            self._on_message = on_message
+            self._listening = True
+            self._failures = 0
 
-        if hasattr(self._wx, "GetNextNewMessage"):
-            self._thread = threading.Thread(target=self._poll_new_messages,
-                                            name="wx-poll", daemon=True)
-            self._thread.start()
-        elif hasattr(self._wx, "AddListenChat") and hasattr(self._wx, "StartListening"):
-            for name in self.get_contacts():
+            if hasattr(self._wx, "GetNextNewMessage"):
+                self._thread = threading.Thread(target=self._poll_new_messages,
+                                                name="wx-poll", daemon=True)
+                self._thread.start()
+            elif hasattr(self._wx, "AddListenChat") and hasattr(self._wx, "StartListening"):
+                for name in self.get_contacts():
+                    try:
+                        self._wx.AddListenChat(name, self._listen_callback)
+                    except Exception as exc:
+                        log.warning("订阅会话 %s 失败：%s", name, exc)
                 try:
-                    self._wx.AddListenChat(name, self._listen_callback)
+                    self._wx.StartListening()
                 except Exception as exc:
-                    log.warning("订阅会话 %s 失败：%s", name, exc)
-            try:
-                self._wx.StartListening()
-            except Exception as exc:
-                log.warning("启动微信监听回调失败：%s", exc)
-        else:
-            self._thread = threading.Thread(target=self._poll_loop,
-                                            name="wx-poll-fallback", daemon=True)
-            self._thread.start()
+                    log.warning("启动微信监听回调失败：%s", exc)
+            else:
+                self._thread = threading.Thread(target=self._poll_loop,
+                                                name="wx-poll-fallback", daemon=True)
+                self._thread.start()
         log.info("微信监听已启动")
         return True
 
     def stop_listening(self) -> None:
-        self._listening = False
+        with self._lock:
+            self._listening = False
+            thread = self._thread
         if self._wx is not None and hasattr(self._wx, "StopListening"):
             try:
                 self._wx.StopListening(remove=True)
             except Exception as exc:
                 log.debug("停止微信监听回调失败：%s", exc)
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
+        if thread is not None:
+            thread.join(timeout=3)
+            if thread.is_alive():
+                # 不置空 self._thread，start_listening 会因此拒绝重复启动
+                self._last_error = "监听线程未在 3 秒内退出（微信可能无响应），已停止接收新消息"
+                log.warning("%s", self._last_error)
+                log.info("微信监听已停止（线程仍在退出中）")
+                return
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
         log.info("微信监听已停止")
 
     def _dispatch(self, msg: dict) -> None:
         self._last_message_at = datetime.now().isoformat(timespec="seconds")
+        if msg.get("type") == "image" and not msg.get("img"):
+            # 图片下载放在监听线程做，避免界面线程做磁盘 IO
+            path = self.download_media(msg.get("_obj"))
+            if path:
+                msg["img"] = path
         if self._on_message is not None:
             try:
                 self._on_message(msg)
@@ -335,7 +401,7 @@ class WeChatService:
         except Exception as exc:
             log.warning("下载消息媒体失败：%s", exc)
             p = None
-        if p and isinstance(p, (str, Path)):
+        if p and isinstance(p, (str, Path)) and Path(p).exists():
             return str(p)
         if save_dir.exists():
             try:
@@ -367,13 +433,14 @@ class WeChatService:
         if not self._knowledge.enabled():
             log.debug("知识库技能已停用，跳过自动入库")
             return
-        obj = msg.get("_obj")
-        mtype = str(msg.get("type") or "").lower()
 
+        mtype = str(msg.get("type") or "").lower()
+        if mtype in ("system", "time", "recall"):
+            return
+
+        obj = msg.get("_obj")
         incoming = msg.get("direction", "in") != "out"
-        if obj is not None and ("file" in mtype or "doc" in mtype) and hasattr(obj, "download"):
-            if any(ext in mtype for ext in ("image", "img", "photo")):
-                return
+        if mtype == "file" and obj is not None and hasattr(obj, "download"):
             try:
                 try:
                     p = obj.download(dir_path=str(paths.knowledge_dir()))
@@ -389,7 +456,7 @@ class WeChatService:
         if not path:
             return
         p = Path(path)
-        if p.exists() and p.is_file():
+        if p.exists() and p.is_file() and p.suffix.lower() in _DOC_EXTENSIONS:
             self._register_file(p, msg, incoming)
 
     def _register_file(self, p: Path, msg: dict, incoming: bool = True) -> None:

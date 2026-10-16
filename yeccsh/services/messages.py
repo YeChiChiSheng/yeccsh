@@ -1,12 +1,15 @@
 """话题消息持久化：JSONL 落盘，按会话分组读回。
 
 文件位置：%APPDATA%/yeccsh/data/messages.jsonl
-每行一条消息，字段白名单化，保证只写入可 JSON 序列化的内容。
+- 每行一条消息，字段白名单化，保证只写入可 JSON 序列化的内容。
+- 内存里按会话惰性缓存（只保留访问过的话题），避免长年运行后整份文件常驻。
+- 清空/删除会话时流式重写文件，不依赖内存快照（防止把磁盘上更新的内容覆盖掉）。
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +27,9 @@ class MessageStore:
     def __init__(self, path: Path | None = None):
         self._path = Path(path) if path else paths.messages_file()
         self._lock = threading.RLock()
-        self._cache: dict[str, list[dict[str, Any]]] | None = None
+        self._sessions: dict[str, list[dict[str, Any]]] = {}
+        self._counts: dict[str, int] | None = None
+        self.last_error = ""
 
     # ---- 内部 ----------------------------------------------------------
     def _clean(self, session_id: str, msg: dict) -> dict[str, Any]:
@@ -36,10 +41,10 @@ class MessageStore:
         record.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
         return record
 
-    def _read_file(self) -> dict[str, list[dict[str, Any]]]:
-        grouped: dict[str, list[dict[str, Any]]] = {}
+    def _iter_records(self):
+        """逐行迭代磁盘内容，跳过损坏行。"""
         if not self._path.exists():
-            return grouped
+            return
         try:
             with open(self._path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -49,63 +54,96 @@ class MessageStore:
                     try:
                         record = json.loads(line)
                     except (json.JSONDecodeError, ValueError):
-                        continue  # 单行损坏不影响其余记录
-                    if not isinstance(record, dict):
                         continue
-                    sid = record.get("session_id")
-                    if sid:
-                        grouped.setdefault(sid, []).append(record)
+                    if isinstance(record, dict) and record.get("session_id"):
+                        yield record
         except OSError as exc:
             log.error("读取消息文件失败：%s", exc)
-        return grouped
 
-    def _all(self) -> dict[str, list[dict[str, Any]]]:
-        if self._cache is None:
-            self._cache = self._read_file()
-        return self._cache
+    def _scan(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for record in self._iter_records():
+            sid = record["session_id"]
+            counts[sid] = counts.get(sid, 0) + 1
+        self._counts = counts
+        return counts
 
-    def _rewrite(self, grouped: dict[str, list[dict[str, Any]]]) -> None:
-        """整体重写消息文件（清空/删除话题时使用），原子替换。"""
-        tmp = self._path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            for sid, records in grouped.items():
-                for record in records:
-                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    def _session_count(self, session_id: str) -> int:
+        sid = session_id or ""
+        if sid in self._sessions:
+            return len(self._sessions[sid])
+        if self._counts is None:
+            self._scan()
+        return (self._counts or {}).get(sid, 0)
+
+    def _rewrite_without(self, session_id: str) -> int:
+        """流式重写：跳过指定会话的所有行，返回删除条数。原子替换。"""
+        removed = 0
+        tmp = self._path.with_name(f"messages.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as out:
+            for record in self._iter_records():
+                if record.get("session_id") == session_id:
+                    removed += 1
+                    continue
+                out.write(json.dumps(record, ensure_ascii=False) + "\n")
         tmp.replace(self._path)
-        self._cache = grouped
+        return removed
 
     # ---- 对外接口 ------------------------------------------------------
     def append(self, session_id: str, msg: dict) -> dict[str, Any]:
-        """追加一条消息并立即落盘。"""
+        """追加一条消息并立即落盘。
+
+        落盘失败时会在返回的记录里带 `_unsaved=True` 并设置 last_error，
+        调用方应据此提示用户（不要让它看起来像已保存）。
+        """
         record = self._clean(session_id, msg)
         with self._lock:
-            grouped = self._all()  # 先确保缓存已加载，避免写盘后重复计入
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self._path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                self.last_error = ""
             except OSError as exc:
+                self.last_error = str(exc)
+                record["_unsaved"] = True
                 log.error("消息落盘失败（会话 %s）：%s", session_id, exc)
-            grouped.setdefault(session_id, []).append(record)
+            sid = session_id or ""
+            if sid in self._sessions:
+                self._sessions[sid].append(record)
+            if self._counts is not None:
+                self._counts[sid] = self._counts.get(sid, 0) + 1
         return record
 
     def load(self, session_id: str) -> list[dict[str, Any]]:
+        sid = session_id or ""
         with self._lock:
-            return list(self._all().get(session_id or "", []))
+            cached = self._sessions.get(sid)
+            if cached is not None:
+                return list(cached)
+            records = [r for r in self._iter_records() if r.get("session_id") == sid]
+            self._sessions[sid] = records
+            if self._counts is not None:
+                self._counts[sid] = len(records)
+            return list(records)
 
     def count(self, session_id: str) -> int:
         with self._lock:
-            return len(self._all().get(session_id or "", []))
+            return self._session_count(session_id)
+
+    def total_count(self) -> int:
+        with self._lock:
+            if self._counts is None:
+                self._scan()
+            return sum((self._counts or {}).values())
 
     def clear(self, session_id: str) -> int:
         """清空某话题的消息，返回删除条数。"""
+        sid = session_id or ""
         with self._lock:
-            grouped = self._all()
-            removed = len(grouped.get(session_id, []))
-            if not removed:
-                return 0
-            grouped.pop(session_id, None)
-            self._rewrite(grouped)
+            removed = self._rewrite_without(sid) if self._path.exists() else 0
+            self._sessions.pop(sid, None)
+            if self._counts is not None:
+                self._counts[sid] = 0
             return removed
 
     def drop(self, session_id: str) -> int:
@@ -113,8 +151,10 @@ class MessageStore:
 
     def all_records(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(r) for records in self._all().values() for r in records]
+            return [dict(r) for r in self._iter_records()]
 
     def reload(self) -> None:
+        """丢弃内存缓存，下次访问重新从磁盘读取（恢复备份后必须调用）。"""
         with self._lock:
-            self._cache = None
+            self._sessions.clear()
+            self._counts = None

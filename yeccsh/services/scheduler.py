@@ -1,23 +1,37 @@
-"""定时任务：每日 18:00 日志、每周日 18:30 总结、每月末 19:00 总结。
+"""定时任务：每日 18:00 日志、18:05 自动备份、每周日 18:30 总结、每月末 19:00 总结。
 
 - 受「技能」开关控制：技能页停用后不再排定对应任务。
-- 支持漏跑补做：启动 10 秒后检查当日/本周/上月的成果文件，缺失则补跑一次。
+- 支持漏跑补做：启动 10 秒后检查当天/昨天/本周/上月的成果文件，缺失或需要刷新的补做一次。
 """
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 
-from . import summarize
+from . import activity, summarize
 from .backup import BackupService
 
 log = logging.getLogger(__name__)
 
-_JOB_IDS = ("daily_log", "weekly_summary", "monthly_summary")
+# 由技能开关控制的 job id
+JOB_IDS = ("daily_log", "auto_backup", "weekly_summary", "monthly_summary")
+# 补做日报时向前回溯的天数上限
+_BACKFILL_DAYS = 7
+
+
+def _sunday_reference(now: datetime) -> datetime:
+    """最近一个（含今天的）周日 18:30，用于对齐周报的时间窗口与文件名。"""
+    days = (now.weekday() + 1) % 7
+    return (now - timedelta(days=days)).replace(hour=18, minute=30, second=0, microsecond=0)
+
+
+def _month_end(moment: datetime) -> date:
+    next_month = (moment.replace(day=28) + timedelta(days=4)).replace(day=1)
+    return (next_month - timedelta(days=1)).date()
 
 
 class TaskScheduler:
@@ -46,6 +60,7 @@ class TaskScheduler:
         """按技能开关重建任务列表（技能页改动后调用）。"""
         definitions = [
             ("daily_log", CronTrigger(hour=18, minute=0), self._daily),
+            ("auto_backup", CronTrigger(hour=18, minute=5), self._auto_backup),
             ("weekly_summary", CronTrigger(day_of_week="sun", hour=18, minute=30), self._weekly),
             ("monthly_summary", CronTrigger(day="last", hour=19, minute=0), self._monthly),
         ]
@@ -58,7 +73,7 @@ class TaskScheduler:
                 self._scheduler.add_job(func, trigger, id=skill_id)
                 log.info("已排定定时任务：%s", skill_id)
         for job in self._scheduler.get_jobs():
-            if job.id in _JOB_IDS and job.id not in enabled:
+            if job.id in JOB_IDS and job.id not in enabled:
                 self._scheduler.remove_job(job.id)
                 log.info("技能已停用，移除定时任务：%s", job.id)
 
@@ -80,18 +95,23 @@ class TaskScheduler:
         )
 
     def _catch_up(self) -> None:
-        """补做因关机/休眠错过的总结任务（只补最近一次，避免生成大量陈旧文件）。"""
+        """补做因关机/休眠错过的任务。"""
         now = datetime.now()
+        projects = self.config.get("projects", [])
         try:
-            if self.config.skill_enabled("daily_log", True) and now.hour >= 18:
-                if not summarize.output_path("daily", now).exists():
+            if self.config.skill_enabled("daily_log", True):
+                if now.hour >= 18 and not summarize.output_path("daily", now).exists():
                     log.info("补做每日工作日志：%s", now.date())
                     self._daily()
+                self._backfill_daily(projects, now)
+
+            if self.config.skill_enabled("auto_backup", True) and not self._backed_up_today():
+                log.info("今日尚无备份，补做一次")
+                self._auto_backup()
 
             if self.config.skill_enabled("weekly_summary", True):
-                sunday = now - timedelta(days=(now.weekday() + 1) % 7)
-                due = sunday.date() < now.date() or now.hour >= 18
-                if due and not summarize.output_path("weekly", sunday).exists():
+                sunday = _sunday_reference(now)
+                if sunday <= now and not summarize.output_path("weekly", sunday).exists():
                     log.info("补做每周工作总结：%s", sunday.date())
                     self._weekly(sunday)
 
@@ -100,7 +120,7 @@ class TaskScheduler:
                     day=1, hour=0, minute=0, second=0, microsecond=0
                 ) - timedelta(seconds=1)
                 if not summarize.output_path("monthly", last_month_end).exists():
-                    log.info("补做每月工作总结：%s", last_month_end.strftime("%Y-%m"))
+                    log.info("补做上个月总结：%s", last_month_end.strftime("%Y-%m"))
                     self._monthly(last_month_end)
                 elif now.date() == _month_end(now) and now.hour >= 19:
                     if not summarize.output_path("monthly", now).exists():
@@ -109,13 +129,45 @@ class TaskScheduler:
         except Exception:
             log.exception("补做定时任务失败")
 
+    def _backfill_daily(self, projects: list[dict], now: datetime) -> None:
+        """补出「有活动但缺日报」的历史日期，并刷新昨天的日报（纳入 18:00 之后的活动）。"""
+        for offset in range(1, _BACKFILL_DAYS + 1):
+            day = (now - timedelta(days=offset)).date()
+            start = datetime.combine(day, time.min).isoformat()
+            end = datetime.combine(day, time.max).isoformat()
+            try:
+                has_activity = bool(activity.read_activities(start, end))
+            except Exception as exc:
+                log.warning("读取 %s 的活动记录失败：%s", day, exc)
+                continue
+            if not has_activity:
+                continue
+            exists = summarize.output_path("daily", day).exists()
+            if exists and offset > 1:
+                continue
+            # offset == 1（昨天）即使已有日报也重生成：当天 18:00 生成的快照不含晚间活动
+            log.info("补做/刷新 %s 的每日工作日志", day)
+            summarize.daily_log(projects, day)
+
+    def _backed_up_today(self) -> bool:
+        try:
+            backups = BackupService(self.config).list_backups()
+        except Exception as exc:
+            log.warning("检查今日备份失败：%s", exc)
+            return False
+        if not backups:
+            return False
+        try:
+            return datetime.fromtimestamp(backups[0].stat().st_mtime).date() == datetime.now().date()
+        except OSError:
+            return False
+
     # ---- 任务体 ----------------------------------------------------------
     def _daily(self) -> None:
         try:
             summarize.daily_log(self.config.get("projects", []))
         except Exception:
             log.exception("每日日志生成失败")
-        self._auto_backup()
 
     def _auto_backup(self) -> None:
         try:
@@ -140,8 +192,3 @@ class TaskScheduler:
             summarize.monthly_summary(self.config.get("projects", []), reference)
         except Exception:
             log.exception("每月总结生成失败")
-
-
-def _month_end(moment: datetime) -> date:
-    next_month = (moment.replace(day=28) + timedelta(days=4)).replace(day=1)
-    return (next_month - timedelta(days=1)).date()

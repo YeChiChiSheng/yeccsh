@@ -1,0 +1,5 @@
+# 开发/测试依赖（可选，运行应用本身不需要）
+#   pip install -r requirements-dev.txt
+#   .venv\Scripts\python.exe -m pytest
+pytest==9.1.1
+pytest-qt==4.5.0

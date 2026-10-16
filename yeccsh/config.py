@@ -45,9 +45,23 @@ DEFAULTS: dict[str, Any] = {
         "history_turns": 10,   # 每轮对话携带的历史轮数
         "stream": True,        # 流式输出
     },
+    "tools": {
+        "enabled": True,       # 总开关：关掉后模型只能聊天
+        "list_dir": True,      # 只读类工具（默认开启）
+        "read_file": True,
+        "search_knowledge": True,
+        "list_projects": True,
+        "recent_activity": True,
+        "write_file": False,   # 有副作用的工具（默认关闭，开启后每次执行前仍需确认）
+        "run_command": False,
+        "send_wechat_message": False,
+        "max_rounds": 5,       # 一次提问最多允许的工具往返轮数
+        "workdir": "",         # 文件类工具允许操作的根目录，空 = 用户主目录
+    },
     "providers": [],           # 大模型接入配置
     "skills": [
         {"id": "daily_log", "name": "每日工作日志", "enabled": True},
+        {"id": "auto_backup", "name": "自动备份与清理", "enabled": True},
         {"id": "weekly_summary", "name": "每周工作总结", "enabled": True},
         {"id": "monthly_summary", "name": "每月工作总结", "enabled": True},
         {"id": "knowledge", "name": "知识库", "enabled": True},
@@ -66,6 +80,21 @@ class Config:
         self._lock = threading.RLock()
         self.load_error = ""
         self._data = self._load()
+        self._ensure_skills()
+
+    def _ensure_skills(self) -> None:
+        """补齐默认技能项（旧配置里的技能列表会整体覆盖默认值，缺项在这里补上）。"""
+        skills = self._data.get("skills")
+        if not isinstance(skills, list):
+            skills = []
+        known = {s.get("id") for s in skills if isinstance(s, dict)}
+        added = False
+        for default_skill in DEFAULTS["skills"]:
+            if default_skill["id"] not in known:
+                skills.append(dict(default_skill))
+                added = True
+        if added or self._data.get("skills") is not skills:
+            self._data["skills"] = skills
 
     # ---- 载入 / 保存 -------------------------------------------------
     def _load(self) -> dict[str, Any]:

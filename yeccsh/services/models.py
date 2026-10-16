@@ -1,42 +1,76 @@
-"""大模型接入：本地 Ollama 与 OpenAI 兼容 API（含流式输出）。"""
+"""大模型接入：本地 Ollama 与 OpenAI 兼容 API（流式输出 + 工具调用）。"""
 from __future__ import annotations
 
 import json
 import logging
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
 DeltaCallback = Callable[[str], None]
+ParseCallback = Callable[[dict, dict], str]
 
 
 class ProviderError(Exception):
     """模型接入错误。"""
 
 
-def _http_json(method: str, url: str, payload: dict | None = None,
-               api_key: str | None = None, timeout: int = 15) -> Any:
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    data = None
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
+class ChatResult:
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    provider: str = "openai"
+
+    def assistant_message(self) -> dict:
+        """把本轮助手输出转成可以回填进 messages 的格式。"""
+        if self.provider == "openai":
+            return {
+                "role": "assistant",
+                "content": self.content or "",
+                "tool_calls": [
+                    {"id": call.id, "type": "function",
+                     "function": {"name": call.name,
+                                  "arguments": json.dumps(call.arguments, ensure_ascii=False)}}
+                    for call in self.tool_calls
+                ],
+            }
+        return {
+            "role": "assistant",
+            "content": self.content or "",
+            "tool_calls": [
+                {"function": {"name": call.name, "arguments": call.arguments}}
+                for call in self.tool_calls
+            ],
+        }
+
+    def tool_message(self, call_id: str, content: str) -> dict:
+        if self.provider == "openai":
+            return {"role": "tool", "tool_call_id": call_id, "content": content}
+        return {"role": "tool", "content": content}
+
+
+def _loads_arguments(raw: Any) -> dict:
+    """模型给的 arguments 可能是 JSON 字符串或已经是 dict，宽松解析。"""
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        return {}
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = ""
-        try:
-            body = exc.read().decode("utf-8", "ignore")[:300]
-        except Exception:
-            pass
-        raise ProviderError(f"HTTP {exc.code} {exc.reason} {body}") from exc
-    except Exception as exc:
-        raise ProviderError(_friendly_error(exc)) from exc
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except (json.JSONDecodeError, ValueError):
+        return {"_raw": text}
 
 
 def _friendly_error(exc: Exception) -> str:
@@ -50,41 +84,119 @@ def _friendly_error(exc: Exception) -> str:
     return msg
 
 
+def _http_json(method: str, url: str, payload: dict | None = None,
+               api_key: str | None = None, timeout: int = 15) -> Any:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "ignore")[:300]
+        except Exception:
+            pass
+        raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
+    except Exception as exc:
+        raise ProviderError(_friendly_error(exc)) from exc
+
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, ValueError) as exc:
+        hint = body.strip()[:200] or "(空响应)"
+        raise ProviderError(f"响应不是合法 JSON：{hint}") from exc
+
+
 def _stream_lines(request: urllib.request.Request, on_delta: DeltaCallback | None,
-                  extract: Callable[[dict], str], timeout: int = 300) -> str:
-    """读取 SSE / NDJSON 流式响应，逐块回调并返回全文。"""
+                  parse: ParseCallback, timeout: int = 300) -> tuple[str, dict]:
+    """读取 SSE / NDJSON 流式响应。
+
+    parse(data, acc) 负责累积工具调用并返回本行的文本分片；
+    解析不到任何有效数据时抛 ProviderError，而不是静默返回空串。
+    """
     chunks: list[str] = []
+    raw_preview: list[str] = []
+    acc: dict = {}
+    parsed = 0
+    saw_done = False
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", "ignore").strip()
                 if not line:
                     continue
+                if not chunks and len(raw_preview) < 3:
+                    raw_preview.append(line[:80])
                 if line.startswith("data:"):
                     line = line[5:].strip()
-                if not line or line == "[DONE]":
-                    if line == "[DONE]":
-                        break
+                if not line:
                     continue
+                if line == "[DONE]":
+                    saw_done = True
+                    break
                 try:
                     data = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
-                chunk = extract(data)
+                if not isinstance(data, dict):
+                    continue
+                parsed += 1
+                error = data.get("error")
+                if error:
+                    raise ProviderError(f"模型返回错误：{error}")
+                chunk = parse(data, acc)
                 if chunk:
                     chunks.append(chunk)
                     if on_delta is not None:
                         on_delta(chunk)
+                if data.get("done") is True:
+                    break
     except urllib.error.HTTPError as exc:
-        body = ""
+        detail = ""
         try:
-            body = exc.read().decode("utf-8", "ignore")[:300]
+            detail = exc.read().decode("utf-8", "ignore")[:300]
         except Exception:
             pass
-        raise ProviderError(f"HTTP {exc.code} {exc.reason} {body}") from exc
+        raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
+    except ProviderError:
+        raise
     except Exception as exc:
         raise ProviderError(_friendly_error(exc)) from exc
-    return "".join(chunks)
+
+    if parsed == 0 and not saw_done:
+        preview = " | ".join(raw_preview)[:200] or "(空响应)"
+        raise ProviderError(f"响应不是有效的流式数据（可能是代理/网关拦截）：{preview}")
+    return "".join(chunks), acc
+
+
+def _tool_calls_from_openai(raw_calls: list) -> list[ToolCall]:
+    calls = []
+    for i, tc in enumerate(raw_calls or []):
+        fn = (tc or {}).get("function") or {}
+        calls.append(ToolCall(
+            id=tc.get("id") or f"call_{i}",
+            name=fn.get("name") or "",
+            arguments=_loads_arguments(fn.get("arguments")),
+        ))
+    return calls
+
+
+def _tool_calls_from_ollama(raw_calls: list) -> list[ToolCall]:
+    calls = []
+    for i, tc in enumerate(raw_calls or []):
+        fn = (tc or {}).get("function") or {}
+        calls.append(ToolCall(
+            id=f"call_{i}",
+            name=fn.get("name") or "",
+            arguments=_loads_arguments(fn.get("arguments")),
+        ))
+    return calls
 
 
 class OllamaProvider:
@@ -96,27 +208,47 @@ class OllamaProvider:
 
     def list_models(self) -> list[str]:
         data = _http_json("GET", f"{self.base_url}/api/tags")
+        if isinstance(data, dict) and data.get("error"):
+            raise ProviderError(f"模型返回错误：{data['error']}")
         return [m.get("name") for m in data.get("models", [])]
 
-    def chat(self, messages: list[dict], on_delta: DeltaCallback | None = None,
-             **kwargs) -> str:
-        payload = {
+    @staticmethod
+    def _parse_stream(data: dict, acc: dict) -> str:
+        message = data.get("message") or {}
+        for i, tc in enumerate(message.get("tool_calls") or []):
+            acc[i] = tc
+        return message.get("content") or ""
+
+    def chat_with_tools(self, messages: list[dict], on_delta: DeltaCallback | None = None,
+                        tools: list[dict] | None = None, **kwargs) -> ChatResult:
+        payload: dict = {
             "model": self.cfg.get("model") or "llama3",
             "messages": messages,
             "stream": on_delta is not None,
         }
+        if tools:
+            payload["tools"] = tools
         url = f"{self.base_url}/api/chat"
         if on_delta is None:
             data = _http_json("POST", url, payload, timeout=300)
-            return (data.get("message") or {}).get("content", "")
+            if isinstance(data, dict) and data.get("error"):
+                raise ProviderError(f"模型返回错误：{data['error']}")
+            message = data.get("message") or {}
+            return ChatResult(content=message.get("content") or "",
+                              tool_calls=_tool_calls_from_ollama(message.get("tool_calls")),
+                              provider="ollama")
         request = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST",
         )
-        return _stream_lines(
-            request, on_delta,
-            lambda d: ((d.get("message") or {}).get("content") or ""),
-        )
+        text, acc = _stream_lines(request, on_delta, self._parse_stream)
+        return ChatResult(content=text,
+                          tool_calls=_tool_calls_from_ollama([acc[k] for k in sorted(acc)]),
+                          provider="ollama")
+
+    def chat(self, messages: list[dict], on_delta: DeltaCallback | None = None,
+             **kwargs) -> str:
+        return self.chat_with_tools(messages, on_delta=on_delta).content
 
 
 class OpenAICompatibleProvider:
@@ -129,19 +261,44 @@ class OpenAICompatibleProvider:
 
     def list_models(self) -> list[str]:
         data = _http_json("GET", f"{self.base_url}/models", api_key=self.api_key)
+        if isinstance(data, dict) and data.get("error"):
+            raise ProviderError(f"模型返回错误：{data['error']}")
         return [m.get("id") for m in data.get("data", [])]
 
-    def chat(self, messages: list[dict], on_delta: DeltaCallback | None = None,
-             **kwargs) -> str:
-        payload = {
+    @staticmethod
+    def _parse_stream(data: dict, acc: dict) -> str:
+        delta = ((data.get("choices") or [{}])[0]).get("delta") or {}
+        for tc in delta.get("tool_calls") or []:
+            index = tc.get("index", 0)
+            slot = acc.setdefault(index, {"id": "", "function": {"name": "", "arguments": ""}})
+            if tc.get("id"):
+                slot["id"] = tc["id"]
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                slot["function"]["name"] = fn["name"]
+            if fn.get("arguments"):
+                slot["function"]["arguments"] += fn["arguments"]
+        return delta.get("content") or ""
+
+    def chat_with_tools(self, messages: list[dict], on_delta: DeltaCallback | None = None,
+                        tools: list[dict] | None = None, **kwargs) -> ChatResult:
+        payload: dict = {
             "model": self.cfg.get("model") or "gpt-4o-mini",
             "messages": messages,
             "stream": on_delta is not None,
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         url = f"{self.base_url}/chat/completions"
         if on_delta is None:
             data = _http_json("POST", url, payload, api_key=self.api_key, timeout=300)
-            return (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+            if isinstance(data, dict) and data.get("error"):
+                raise ProviderError(f"模型返回错误：{data['error']}")
+            message = ((data.get("choices") or [{}])[0]).get("message") or {}
+            return ChatResult(content=message.get("content") or "",
+                              tool_calls=_tool_calls_from_openai(message.get("tool_calls")),
+                              provider="openai")
 
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if self.api_key:
@@ -149,13 +306,14 @@ class OpenAICompatibleProvider:
         request = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
         )
+        text, acc = _stream_lines(request, on_delta, self._parse_stream)
+        return ChatResult(content=text,
+                          tool_calls=_tool_calls_from_openai([acc[k] for k in sorted(acc)]),
+                          provider="openai")
 
-        def extract(data: dict) -> str:
-            choices = data.get("choices") or [{}]
-            delta = choices[0].get("delta") or {}
-            return delta.get("content") or ""
-
-        return _stream_lines(request, on_delta, extract)
+    def chat(self, messages: list[dict], on_delta: DeltaCallback | None = None,
+             **kwargs) -> str:
+        return self.chat_with_tools(messages, on_delta=on_delta).content
 
 
 def build_provider(cfg: dict):

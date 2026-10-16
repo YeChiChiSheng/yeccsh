@@ -152,10 +152,13 @@ class DisplayPage(QWidget):
 class DataPage(QWidget):
     """备份 / 恢复 / 保留时长 / 备份位置 / 存储位置 / 隐私 / Markdown 导出。"""
 
-    def __init__(self, config: Config, backup: BackupService):
+    def __init__(self, config: Config, backup: BackupService, messages=None,
+                 on_data_changed=None):
         super().__init__()
         self.config = config
         self.backup = backup
+        self.messages = messages
+        self._on_data_changed = on_data_changed
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
 
@@ -255,7 +258,9 @@ class DataPage(QWidget):
 
     def _refresh_storage_hint(self) -> None:
         if paths.storage_fallback():
-            self.storage_hint.setText(f"⚠ {paths.storage_note()}（当前实际使用 {paths.storage_root()}）")
+            self.storage_hint.setText(
+                f"⚠ {paths.storage_note()}（当前实际使用 {paths.storage_root()}）"
+            )
         else:
             self.storage_hint.setText(f"当前使用：{paths.storage_root()}")
 
@@ -266,15 +271,19 @@ class DataPage(QWidget):
         self._update_backup_cfg(dir=self.dir_edit.text().strip())
 
     def _on_storage(self) -> None:
-        text = self.storage_edit.text().strip()
-        self.config.update_section("storage", root=text or paths.DEFAULT_STORAGE_ROOT)
+        text = self.storage_edit.text().strip() or paths.DEFAULT_STORAGE_ROOT
+        if text == self.config.storage_root() and Path(text) == paths.storage_root():
+            return  # 没改动：不写盘、不弹框
+        self.storage_edit.setText(text)
+        self.config.update_section("storage", root=text)
         self.config.save()
-        root = paths.set_storage_root(self.config.storage_root())
+        root = paths.set_storage_root(text)
         self._refresh_storage_hint()
         QMessageBox.information(
             self, "存储位置已更新",
             f"日志与图片将写入：\n{root}\n\n"
-            "已打开的日志文件会在重启后切换到新位置。"
+            "已打开的日志文件会在重启后切换到新位置；"
+            "历史日志仍留在原目录，不会自动搬移。"
         )
 
     def _on_log_content(self, checked: bool) -> None:
@@ -302,17 +311,33 @@ class DataPage(QWidget):
             return
         confirm = QMessageBox.question(
             self, "确认恢复",
-            "恢复将覆盖当前数据（恢复前会自动做一次安全备份）。\n"
-            "备份中的模型配置不含 API Key，恢复后需重新填写。是否继续？"
+            "将用备份内容覆盖当前的消息记录、活动日志与知识库文件"
+            "（恢复前会自动做一次安全备份）。\n\n"
+            "当前的模型设置与 API Key 不受影响。是否继续？"
         )
         if confirm != QMessageBox.Yes:
             return
         try:
             safety = self.backup.restore(path)
-            QMessageBox.information(self, "恢复完成", f"已从备份恢复。\n恢复前安全备份：\n{safety}")
         except Exception as exc:
             log.exception("恢复失败")
             QMessageBox.critical(self, "恢复失败", describe_error(exc))
+            return
+        if self.messages is not None:
+            self.messages.reload()
+        if self._on_data_changed is not None:
+            self._on_data_changed()
+        report = self.backup.last_report
+        detail = f"已恢复 {report.get('restored', 0)} 个文件"
+        if report.get("skipped"):
+            detail += f"，跳过 {report.get('skipped')} 个"
+        warn = ""
+        if report.get("warnings"):
+            warn = "\n\n注意事项：\n- " + "\n- ".join(report["warnings"][:5])
+        QMessageBox.information(
+            self, "恢复完成",
+            f"{detail}。\n恢复前安全备份：\n{safety}{warn}"
+        )
 
     def _do_export(self) -> None:
         default = str(Path.home() / f"yeccsh_export_{datetime.now():%Y%m%d}.md")
@@ -448,7 +473,8 @@ class ModelsPage(QWidget):
         active = self.config.get("active_provider") or ""
         self.provider_list.blockSignals(True)
         self.provider_list.clear()
-        for p in self._providers():
+        providers = self._providers()
+        for p in providers:
             mark = "★ " if p.get("id") and p.get("id") == active else ""
             self.provider_list.addItem(f"{mark}{p.get('name') or '未命名'}  [{p.get('type')}]")
         self.provider_list.blockSignals(False)
@@ -487,12 +513,15 @@ class ModelsPage(QWidget):
     def _delete(self) -> None:
         row = self.provider_list.currentRow()
         providers = self._providers()
-        if 0 <= row < len(providers):
-            removed = providers.pop(row)
-            self.config.set("providers", providers)
-            if self.config.get("active_provider") == removed.get("id"):
-                self.config.set("active_provider", "")
-            self.config.save()
+        if not (0 <= row < len(providers)):
+            return
+        removed = providers.pop(row)
+        self.config.set("providers", providers)
+        if self.config.get("active_provider") == removed.get("id") or not providers:
+            # 保持「当前使用」与列表一致：删掉当前项后指向第一个（或清空）
+            first_id = providers[0].get("id", "") if providers else ""
+            self.config.set("active_provider", first_id)
+        self.config.save()
         self.load()
 
     def _use(self) -> None:
@@ -583,22 +612,26 @@ class ModelsPage(QWidget):
 
 
 SKILL_HINTS = {
-    "daily_log": "每天 18:00 生成当日工作日志（错过会在启动后补做）",
-    "weekly_summary": "每周日 18:30 生成周总结",
-    "monthly_summary": "每月末 19:00 生成月总结",
-    "knowledge": "文档入库与检索；同时控制微信文件是否自动入库",
+    "daily_log": "每天 18:00 生成当日工作日志；错过的会在启动后补做",
+    "auto_backup": "每天 18:05 自动备份数据，并按保留期清理旧备份",
+    "weekly_summary": "每周日 18:30 生成周总结；错过会在启动后补做",
+    "monthly_summary": "每月末 19:00 生成月总结；上月缺失会在启动后补做",
+    "knowledge": "文档入库、正文索引与检索；同时控制微信文件是否自动入库",
     "wechat": "实时读取微信消息（需安装 wxauto 并登录微信 PC 版）",
 }
 
 
 class SkillsPage(QWidget):
-    """内置技能开关（直接控制定时任务与微信/知识库行为）。"""
+    """内置技能开关（直接控制定时任务、备份与微信/知识库行为）。"""
 
-    def __init__(self, config: Config, scheduler=None, wechat=None):
+    def __init__(self, config: Config, scheduler=None, wechat=None, knowledge=None,
+                 wechat_switch=None):
         super().__init__()
         self.config = config
         self.scheduler = scheduler
         self.wechat = wechat
+        self.knowledge = knowledge
+        self._wechat_switch = wechat_switch
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         hint = QLabel("启用/停用内置技能，改动立即生效（定时任务会重新排定）。")
@@ -634,16 +667,34 @@ class SkillsPage(QWidget):
         if current:
             self.detail.setText(SKILL_HINTS.get(current.data(Qt.UserRole), ""))
 
+    def _set_checked(self, skill_id: str, enabled: bool) -> None:
+        self.skill_list.blockSignals(True)
+        for i in range(self.skill_list.count()):
+            item = self.skill_list.item(i)
+            if item.data(Qt.UserRole) == skill_id:
+                item.setCheckState(Qt.Checked if enabled else Qt.Unchecked)
+        self.skill_list.blockSignals(False)
+        self.config.set_skill_enabled(skill_id, enabled)
+
     def _on_item_changed(self, item: QListWidgetItem) -> None:
         skill_id = item.data(Qt.UserRole)
         enabled = item.checkState() == Qt.Checked
         self.config.set_skill_enabled(skill_id, enabled)
 
         if skill_id == "wechat":
+            # 微信开关是「立即可用」的：未安装或启动失败时把勾选回滚，不留下假状态
+            if enabled and self._wechat_switch is not None:
+                if not self._wechat_switch(True):
+                    self._set_checked("wechat", False)
+                    self.config.update_section("wechat", enabled=False)
+                    self.config.save()
+                    return
+            elif not enabled:
+                if self._wechat_switch is not None:
+                    self._wechat_switch(False)
             self.config.update_section("wechat", enabled=enabled)
             self.config.save()
-            if self.wechat is not None and not enabled and self.wechat.listening:
-                self.wechat.stop_listening()
+
         if self.scheduler is not None:
             self.scheduler.reload_jobs()
         log.info("技能 %s -> %s", skill_id, "启用" if enabled else "停用")
@@ -745,17 +796,22 @@ class StatusPage(QWidget):
                    for x in (self.config.get("skills") or []) if x.get("enabled")]
         s["skills"].setText("、".join(enabled) or "无")
 
+        stats = self.knowledge.stats()
         s["knowledge"].setText(
-            f"{len(self.knowledge.list_documents())} 份"
+            f"{stats['total']} 份（已索引正文 {stats['indexed']} 份"
+            + (f"，未索引 {stats['missing']} 份" if stats["missing"] else "")
+            + "）"
         )
-        s["messages"].setText(f"{len(self.messages.all_records())} 条")
+        s["messages"].setText(f"{self.messages.total_count()} 条")
 
         runs = self.scheduler.next_run_times()
-        s["scheduler"].setText("每日 18:00 日志 · 每周日总结 · 每月末总结")
-        if runs:
-            s["next_run"].setText("；".join(f"{k} → {v}" for k, v in runs.items()))
-        else:
-            s["next_run"].setText("无已排定任务")
+        scheduled = [k for k in runs if k != "catch_up"]
+        s["scheduler"].setText(
+            "；".join(f"{k} → {runs[k]}" for k in scheduled) if scheduled else "无已排定任务"
+        )
+        s["next_run"].setText(
+            f"补做检查：{runs.get('catch_up', '未排定')}" if "catch_up" in runs else "—"
+        )
 
 
 class SettingsDialog(QDialog):
@@ -763,17 +819,21 @@ class SettingsDialog(QDialog):
         ("display", "显示设置"),
         ("data", "数据设置"),
         ("models", "模型设置"),
+        ("tools", "Agent 工具"),
         ("skills", "技能"),
         ("status", "工作台"),
     ]
 
     def __init__(self, config: Config, backup: BackupService, app: QApplication,
                  parent=None, page: str = "display", wechat=None, knowledge=None,
-                 scheduler=None, messages=None, current_project: str = ""):
+                 scheduler=None, messages=None, current_project: str = "",
+                 wechat_switch=None):
         super().__init__(parent)
         self.config = config
+        # 恢复备份等会改动磁盘数据的操作会把它置为 True，主窗口据此重载缓存
+        self.data_changed = False
         self.setWindowTitle("设置")
-        self.resize(820, 620)
+        self.resize(820, 640)
 
         layout = QHBoxLayout(self)
         self.nav = QListWidget()
@@ -785,7 +845,7 @@ class SettingsDialog(QDialog):
         context = {
             "backup": backup, "app": app, "wechat": wechat, "knowledge": knowledge,
             "scheduler": scheduler, "messages": messages,
-            "current_project": current_project,
+            "current_project": current_project, "wechat_switch": wechat_switch,
         }
         for key, label in self.PAGES:
             self.nav.addItem(label)
@@ -795,15 +855,22 @@ class SettingsDialog(QDialog):
         self.stack.currentChanged.connect(lambda i: self.nav.setCurrentRow(i))
         self.select_page(page)
 
+    def _mark_data_changed(self) -> None:
+        self.data_changed = True
+
     def _build_page(self, key: str, ctx: dict) -> QWidget:
         if key == "display":
             return DisplayPage(self.config, ctx["app"])
         if key == "data":
-            return DataPage(self.config, ctx["backup"])
+            return DataPage(self.config, ctx["backup"], ctx["messages"],
+                            self._mark_data_changed)
         if key == "models":
             return ModelsPage(self.config)
+        if key == "tools":
+            return ToolsPage(self.config)
         if key == "skills":
-            return SkillsPage(self.config, ctx["scheduler"], ctx["wechat"])
+            return SkillsPage(self.config, ctx["scheduler"], ctx["wechat"],
+                              ctx["knowledge"], ctx["wechat_switch"])
         return StatusPage(self.config, ctx["backup"], ctx["wechat"], ctx["knowledge"],
                           ctx["scheduler"], ctx["messages"], ctx["current_project"])
 
@@ -813,3 +880,132 @@ class SettingsDialog(QDialog):
                 self.nav.setCurrentRow(i)
                 return
         self.nav.setCurrentRow(0)
+
+
+TOOL_HINTS = {
+    "list_dir": "列出工作目录内的文件与子目录（只读）",
+    "read_file": "读取工作目录内的文本文件（只读，单文件上限 1 MB / 8000 字）",
+    "search_knowledge": "在知识库里检索文档（只读）",
+    "list_projects": "查看项目与话题数量（只读）",
+    "recent_activity": "查看最近几天的活动记录（只读）",
+    "write_file": "写入/追加文件 —— 每次执行前都会弹窗确认",
+    "run_command": "执行命令行 —— 每次执行前都会弹窗确认，超时 30 秒",
+    "send_wechat_message": "通过微信发消息 —— 每次执行前都会弹窗确认，会真的发出去",
+}
+
+_READ_TOOLS = ["list_dir", "read_file", "search_knowledge", "list_projects", "recent_activity"]
+_WRITE_TOOLS = ["write_file", "run_command", "send_wechat_message"]
+
+
+class ToolsPage(QWidget):
+    """Agent 工具开关：只读默认开，有副作用的默认关且逐次确认。"""
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.config = config
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+
+        intro = QLabel(
+            "开启后，模型可以主动调用工具查看你的本地文件与知识库。"
+            "文件类工具只能在工作目录内操作；有副作用的工具每次执行前都会弹窗确认。"
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("sectionTitle")
+        layout.addWidget(intro)
+
+        self.enabled_cb = QCheckBox("允许 Agent 调用工具")
+        layout.addWidget(self.enabled_cb)
+
+        read_group = QGroupBox("只读工具")
+        read_layout = QVBoxLayout(read_group)
+        self.read_boxes: dict[str, QCheckBox] = {}
+        for name in _READ_TOOLS:
+            box = QCheckBox(f"{name}　—　{TOOL_HINTS[name]}")
+            read_layout.addWidget(box)
+            self.read_boxes[name] = box
+        layout.addWidget(read_group)
+
+        write_group = QGroupBox("有副作用的工具（每次都要确认）")
+        write_layout = QVBoxLayout(write_group)
+        warn = QLabel("这些操作会真实改变你的电脑或发出消息，确认用途后再开启。")
+        warn.setObjectName("hint")
+        warn.setWordWrap(True)
+        write_layout.addWidget(warn)
+        self.write_boxes: dict[str, QCheckBox] = {}
+        for name in _WRITE_TOOLS:
+            box = QCheckBox(f"{name}　—　{TOOL_HINTS[name]}")
+            write_layout.addWidget(box)
+            self.write_boxes[name] = box
+        layout.addWidget(write_group)
+
+        form_group = QGroupBox("范围与上限")
+        form = QFormLayout(form_group)
+        dir_row = QHBoxLayout()
+        self.workdir_edit = QLineEdit()
+        self.workdir_edit.setPlaceholderText(f"默认 {Path.home()}")
+        browse = QPushButton("浏览…")
+        dir_row.addWidget(self.workdir_edit, 1)
+        dir_row.addWidget(browse)
+        form.addRow("工作目录：", dir_row)
+        self.rounds_spin = QSpinBox()
+        self.rounds_spin.setRange(0, 20)
+        self.rounds_spin.setSuffix(" 轮")
+        self.rounds_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self.rounds_spin.setToolTip("一次提问最多允许的工具往返轮数，0 表示不允许调用工具")
+        form.addRow("工具轮数上限：", self.rounds_spin)
+        layout.addWidget(form_group)
+        layout.addStretch(1)
+
+        self.enabled_cb.toggled.connect(self._on_enabled)
+        for name, box in {**self.read_boxes, **self.write_boxes}.items():
+            box.toggled.connect(lambda checked, n=name: self._on_tool_toggled(n, checked))
+        self.workdir_edit.editingFinished.connect(self._on_workdir)
+        self.rounds_spin.valueChanged.connect(self._on_rounds)
+        browse.clicked.connect(self._choose_workdir)
+        self.load()
+
+    # ---- 载入 / 保存 ----------------------------------------------------
+    def load(self) -> None:
+        cfg = self.config.section("tools")
+        self.enabled_cb.setChecked(bool(cfg.get("enabled", True)))
+        for name, box in {**self.read_boxes, **self.write_boxes}.items():
+            default = name in _READ_TOOLS
+            box.setChecked(bool(cfg.get(name, default)))
+        self.workdir_edit.setText(str(cfg.get("workdir") or ""))
+        self.rounds_spin.setValue(int(cfg.get("max_rounds", 5) or 0))
+        self._sync_enabled_state()
+
+    def _sync_enabled_state(self) -> None:
+        active = self.enabled_cb.isChecked()
+        for box in {**self.read_boxes, **self.write_boxes}.values():
+            box.setEnabled(active)
+        self.workdir_edit.setEnabled(active)
+        self.rounds_spin.setEnabled(active)
+
+    def _update(self, **kw) -> None:
+        self.config.update_section("tools", **kw)
+        self.config.save()
+
+    def _on_enabled(self, checked: bool) -> None:
+        self._update(enabled=checked)
+        self._sync_enabled_state()
+
+    def _on_tool_toggled(self, name: str, checked: bool) -> None:
+        self._update(**{name: checked})
+
+    def _on_workdir(self) -> None:
+        self._update(workdir=self.workdir_edit.text().strip())
+
+    def _on_rounds(self, value: int) -> None:
+        self._update(max_rounds=value)
+
+    def _choose_workdir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择 Agent 允许操作的工作目录",
+            self.workdir_edit.text() or str(Path.home()),
+        )
+        if chosen:
+            self.workdir_edit.setText(chosen)
+            self._on_workdir()

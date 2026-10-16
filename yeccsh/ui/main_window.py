@@ -1,6 +1,7 @@
 """主窗口：顶部项目菜单栏 + 话题/知识库侧栏 + Agent 对话/工作记录区。"""
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from datetime import datetime
@@ -36,18 +37,27 @@ from ..services.backup import BackupService
 from ..services.knowledge import KnowledgeService
 from ..services.messages import MessageStore
 from ..services.scheduler import TaskScheduler
+from ..services.tools import ToolApproval, build_registry
 from ..services.wechat import WeChatService
 from .settings_dialog import SettingsDialog
 
 log = logging.getLogger(__name__)
 
 _FAILED_PREFIX = "[调用失败] "
+# 单话题历史里每条消息最多带入模型的字符数，避免上下文爆炸
+_HISTORY_ITEM_CHARS = 2000
+_HISTORY_TOTAL_CHARS = 12000
+# 工具调用过程记录的展示长度上限
+_TOOL_SUMMARY_CHARS = 200
 
 
 class MainWindow(QWidget):
     _chat_reply = Signal(str)
     _chat_delta = Signal(str)
     _wechat_event = Signal(dict)
+    _wechat_detected = Signal(bool)
+    _tool_event = Signal(dict)
+    _confirm_request = Signal(object)
 
     def __init__(self, config: Config, services: dict, scheduler: TaskScheduler,
                  parent=None):
@@ -62,6 +72,7 @@ class MainWindow(QWidget):
         self._chat_busy = False
         self._stream_text: list[str] = []
         self._stream_session: str | None = None
+        # 当前视图里是否已经渲染了本轮流式内容（切话题/重绘后必须复位）
         self._stream_rendered = False
         self._current_session_id: str | None = None
 
@@ -70,6 +81,9 @@ class MainWindow(QWidget):
         self.tray: QSystemTrayIcon | None = None
         self._current_project_id: str | None = None
         self._project_buttons: dict[str, QToolButton] = {}
+        self._last_wechat_error = ""
+        # wxauto 的导入会初始化 UI Automation，可能耗时很久，所以放到后台线程
+        self._wechat_detecting = False
 
         self.setWindowTitle("yeccsh")
         self.setObjectName("mainWindow")
@@ -78,6 +92,9 @@ class MainWindow(QWidget):
         self._chat_reply.connect(self._append_reply)
         self._chat_delta.connect(self._on_chat_delta)
         self._wechat_event.connect(self._on_wechat_event)
+        self._wechat_detected.connect(self._on_wechat_detected)
+        self._tool_event.connect(self._on_tool_event)
+        self._confirm_request.connect(self._handle_confirm)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -105,11 +122,14 @@ class MainWindow(QWidget):
 
         self._refresh_projects()
         self._refresh_model_label()
+        self._reload_docs()
+        self._init_wechat_async()
         self._update_wechat_status()
-        self._maybe_autostart_wechat()
 
         if config.load_error:
             self.set_hint(f"配置已重置：{config.load_error}")
+        if self.knowledge.corrupt_backup:
+            self.set_hint(f"知识库清单损坏，已留档并重建：{self.knowledge.corrupt_backup}")
 
     # ---------- 顶部菜单栏 ------------------------------------------------
     def _build_top_bar(self) -> QFrame:
@@ -150,8 +170,9 @@ class MainWindow(QWidget):
         menu.addAction("显示设置", lambda: self.open_settings("display"))
         menu.addAction("数据设置", lambda: self.open_settings("data"))
         menu.addAction("模型设置", lambda: self.open_settings("models"))
-        menu.addSeparator()
+        menu.addAction("Agent 工具", lambda: self.open_settings("tools"))
         menu.addAction("技能", lambda: self.open_settings("skills"))
+        menu.addSeparator()
         menu.addAction("工作台", lambda: self.open_settings("status"))
         self.settings_btn.setMenu(menu)
         self.settings_btn.setPopupMode(QToolButton.InstantPopup)
@@ -289,13 +310,19 @@ class MainWindow(QWidget):
 
         if self._current_project_id not in self._project_buttons:
             self._current_project_id = projects[0].get("id")
-        self._switch_project(self._current_project_id)
+            self._switch_project(self._current_project_id)
+        else:
+            # 只是刷新（重命名/改关键词等）：保留当前话题与对话区
+            for p, b in self._project_buttons.items():
+                b.setChecked(p == self._current_project_id)
+            self._reload_topics()
 
     def _switch_project(self, pid: str | None) -> None:
         if not pid:
             return
         self._current_project_id = pid
         self._current_session_id = None
+        self._stream_rendered = False
         self.chat_display.clear()
         for p, b in self._project_buttons.items():
             b.setChecked(p == pid)
@@ -325,7 +352,7 @@ class MainWindow(QWidget):
         name, ok = QInputDialog.getText(self, "重命名项目", "新名称：", text=old)
         if ok and name.strip():
             self.config.rename_project(pid, name.strip())
-            self._refresh_projects()
+            self._refresh_projects()  # 保留当前话题
             activity.log_activity(pid, "project", f"重命名项目：{old} -> {name.strip()}")
 
     def _edit_keywords(self, pid: str) -> None:
@@ -360,7 +387,7 @@ class MainWindow(QWidget):
         if confirm == QMessageBox.Yes:
             self.config.remove_project(pid)
             if self._current_project_id == pid:
-                self._current_project_id = self.config.get_projects()[0].get("id")
+                self._current_project_id = None
             self._refresh_projects()
             activity.log_activity("system", "project", f"删除项目：{name}")
 
@@ -395,11 +422,17 @@ class MainWindow(QWidget):
                 self.topic_list.addItem(item)
                 if s.get("id") == selected:
                     current_item = item
-        # blockSignals 期间设置当前项，避免重建列表触发一次多余的重绘
         self.topic_list.setCurrentItem(current_item)
         self.topic_list.blockSignals(False)
-        if current_item is None:
-            self.topic_info_label.setText("当前话题：未选择")
+
+        if current_item is not None:
+            return
+        if selected is not None:
+            # 之前选中的话题已不在本列表（被归类迁移或删除）：必须失效，否则消息会写进别的项目
+            self._current_session_id = None
+            self._stream_rendered = False
+            self.chat_display.clear()
+        self.topic_info_label.setText("当前话题：未选择")
 
     def _select_topic(self, session_id: str | None) -> None:
         if not session_id:
@@ -419,6 +452,12 @@ class MainWindow(QWidget):
         self.topic_info_label.setText(f"当前话题：{first_line}")
         self._current_session_id = current.data(Qt.UserRole)
         self._render_topic_messages()
+
+    def _session_is_current(self, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        session = self.config.find_session(session_id)
+        return bool(session) and session.get("project_id") == self._current_project_id
 
     def _ensure_contact_topic(self, contact: str, project_id: str | None = None) -> str:
         pid = project_id or self._current_project_id or "default"
@@ -443,12 +482,17 @@ class MainWindow(QWidget):
                               {"session_id": session.get("id")})
         if pid == self._current_project_id:
             self._reload_topics()
-            self._select_topic(session.get("id"))
+            # 只在用户当前没在看任何话题时才自动切过去，避免打断
+            if self._current_session_id is None:
+                self._select_topic(session.get("id"))
         return session["id"]
 
     def _ensure_default_topic(self) -> str:
+        if self._session_is_current(self._current_session_id):
+            return self._current_session_id  # type: ignore[return-value]
         if self._current_session_id:
-            return self._current_session_id
+            log.debug("当前话题不属于本项目，改为新建 AI 助手话题")
+            self._current_session_id = None
         pid = self._current_project_id or "default"
         session = self.config.add_session(pid, "AI 助手")
         self._reload_topics()
@@ -483,8 +527,11 @@ class MainWindow(QWidget):
         ):
             return
         removed = self.messages.clear(sid)
+        if self._stream_session == sid:
+            self._stream_session = None  # 正在生成的回复不再回填到这个话题
         if self._current_session_id == sid:
             self.chat_display.clear()
+            self._stream_rendered = False
         self._reload_topics()
         activity.log_activity(self._current_project_id or "default", "topic",
                               f"清空话题记录：{title}（{removed} 条）")
@@ -497,15 +544,22 @@ class MainWindow(QWidget):
             "删除话题", f"确定删除话题「{title}」及其 {count} 条消息记录？"
         ):
             return
+        if self._stream_session == sid:
+            self._stream_session = None
         self.config.remove_session(sid)
         self.messages.drop(sid)
         if self._current_session_id == sid:
             self._current_session_id = None
+            self._stream_rendered = False
             self.chat_display.clear()
         self._reload_topics()
 
     # ---------- 知识库 ----------------------------------------------------
     def _import_doc(self) -> None:
+        if not self.knowledge.enabled():
+            QMessageBox.information(self, "知识库已停用",
+                                    "请先在 设置 → 技能 中启用「知识库」。")
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "导入文档到知识库", "",
             "文档 (*.pdf *.docx *.xlsx *.pptx *.txt *.md *.csv);;所有文件 (*.*)"
@@ -545,16 +599,22 @@ class MainWindow(QWidget):
 
     def _doc_context_menu(self, pos) -> None:
         item = self.doc_list.itemAt(pos)
-        if not item:
-            return
         menu = QMenu(self)
-        reindex_action = menu.addAction("重新抽取正文")
-        delete_action = menu.addAction("删除文档")
+        reindex_action = delete_action = None
+        if item:
+            reindex_action = menu.addAction("重新抽取正文")
+            delete_action = menu.addAction("删除文档")
+            menu.addSeparator()
+        reindex_all_action = menu.addAction("重建全部未索引文档的正文")
         chosen = menu.exec(self.doc_list.mapToGlobal(pos))
-        if chosen == reindex_action:
+        if not chosen:
+            return
+        if item and chosen == reindex_action:
             self._reindex_doc(item)
-        elif chosen == delete_action:
+        elif item and chosen == delete_action:
             self._delete_doc(item)
+        elif chosen == reindex_all_action:
+            self._reindex_all()
 
     def _reindex_doc(self, item) -> None:
         doc_id = item.data(Qt.UserRole)
@@ -565,6 +625,18 @@ class MainWindow(QWidget):
         else:
             QMessageBox.warning(self, "重新索引失败",
                                 "未能抽取到正文，可能是扫描件或缺少解析库。")
+
+    def _reindex_all(self) -> None:
+        stats = self.knowledge.reindex_all()
+        self._reload_docs()
+        if not stats["total"]:
+            QMessageBox.information(self, "无需重建", "所有文档都已建立正文索引。")
+            return
+        QMessageBox.information(
+            self, "重建完成",
+            f"处理 {stats['total']} 份：成功 {stats['done']}，失败 {stats['failed']}。\n"
+            "失败的通常是扫描版 PDF（图片型），只能按文件名检索。"
+        )
 
     def _delete_doc(self, item) -> None:
         name = item.text()
@@ -595,26 +667,34 @@ class MainWindow(QWidget):
         cfg = provider.cfg
         name = cfg.get("name") or cfg.get("model") or "已配置"
         stream = " · 流式" if self.config.chat_stream() else ""
-        self.model_label.setText(f"模型：{name}{stream}")
+        tools = " · 工具" if self.config.section("tools").get("enabled", True) else ""
+        self.model_label.setText(f"模型：{name}{stream}{tools}")
 
     def _history_messages(self, session_id: str, drop_last: bool = False) -> list[dict]:
-        """把当前话题里与助手的往来整理成多轮对话上下文。"""
+        """把当前话题里与助手的往来整理成多轮对话上下文（带长度上限）。"""
         records = [r for r in self.messages.load(session_id)
                    if r.get("direction") in ("me", "assistant")]
         if drop_last and records:
             records = records[:-1]
         turns = self.config.chat_history_turns()
-        if turns:
-            records = records[-turns * 2:]
-        else:
-            records = []
-        history = []
-        for r in records:
+        if not turns:
+            return []
+        records = records[-turns * 2:]
+
+        history: list[dict] = []
+        budget = _HISTORY_TOTAL_CHARS
+        for r in reversed(records):
             content = (r.get("content") or "").strip()
             if not content:
                 continue
+            if len(content) > _HISTORY_ITEM_CHARS:
+                content = content[:_HISTORY_ITEM_CHARS] + "…（已截断）"
+            if len(content) > budget:
+                break
+            budget -= len(content)
             role = "user" if r.get("direction") == "me" else "assistant"
             history.append({"role": role, "content": content})
+        history.reverse()
         return history
 
     def _send_chat(self) -> None:
@@ -628,27 +708,43 @@ class MainWindow(QWidget):
             QMessageBox.information(self, "未配置模型",
                                     "请先在 设置 → 模型设置 中接入一个模型。")
             return
+
         self.chat_input.clear()
         self._chat_busy = True
         self.send_btn.setEnabled(False)
         self.model_label.setText("模型：生成中…")
         self.set_hint("")
+        try:
+            sid = self._ensure_default_topic()
+            self._store_and_show(sid, {"direction": "me", "content": text, "type": "text"})
+            self._stream_text = []
+            self._stream_session = sid
+            self._stream_rendered = False
 
-        sid = self._ensure_default_topic()
-        self._store_and_show(sid, {"direction": "me", "content": text, "type": "text"})
-        self._stream_text = []
-        self._stream_session = sid
-        self._stream_rendered = False
+            context = ""
+            if self.knowledge.enabled():
+                context = self._build_context(self.knowledge.search(text, limit=3))
+            history = self._history_messages(sid, drop_last=True)
+            registry = build_registry(
+                self.config, knowledge=self.knowledge, wechat=self.wechat,
+                confirmer=self._confirm_tool_call,
+            )
+            threading.Thread(
+                target=self._run_chat,
+                args=(provider, text, context, history, registry),
+                name="chat", daemon=True,
+            ).start()
+        except Exception as exc:
+            # 准备阶段失败（磁盘写不了、线程起不来等）：绝不能把发送按钮永久卡住
+            log.exception("发送消息失败")
+            self._chat_busy = False
+            self.send_btn.setEnabled(True)
+            self._refresh_model_label()
+            self.set_hint(f"发送失败：{exc}")
 
-        context = self._build_context(self.knowledge.search(text, limit=3))
-        history = self._history_messages(sid, drop_last=True)
-        threading.Thread(
-            target=self._run_chat,
-            args=(provider, text, context, history),
-            name="chat", daemon=True,
-        ).start()
-
-    def _run_chat(self, provider, text: str, context: str, history: list[dict]) -> None:
+    def _run_chat(self, provider, text: str, context: str, history: list[dict],
+                  registry=None) -> None:
+        """后台线程：多轮工具调用循环，直到模型给出最终回答。"""
         messages: list[dict] = []
         if context:
             messages.append({
@@ -658,16 +754,49 @@ class MainWindow(QWidget):
         messages.extend(history)
         messages.append({"role": "user", "content": text})
 
+        tools = None
+        rounds = 0
+        if registry is not None and registry.tools_enabled() \
+                and hasattr(provider, "chat_with_tools"):
+            tools = registry.specs()
+            if tools:
+                rounds = registry.max_rounds()
+                messages.insert(0, {
+                    "role": "system",
+                    "content": (
+                        "你可以调用工具来查看用户的本地文件、知识库与活动记录。"
+                        "需要事实依据时先调用工具，不要凭空猜测；"
+                        "有副作用的操作需要用户确认，被拒绝时应如实说明。"
+                    ),
+                })
+        if not tools:
+            tools = None
+
+        stream_cb = self._chat_delta.emit if self.config.chat_stream() else None
+        final = ""
         try:
-            if self.config.chat_stream():
-                reply = provider.chat(messages, on_delta=self._chat_delta.emit)
+            for _ in range(rounds + 1):
+                result = provider.chat_with_tools(messages, on_delta=stream_cb, tools=tools)
+                if not result.tool_calls:
+                    final = result.content
+                    break
+                messages.append(result.assistant_message())
+                if result.content.strip():
+                    self._tool_event.emit({"phase": "note", "text": result.content})
+                for call in result.tool_calls:
+                    self._tool_event.emit({"phase": "start", "name": call.name,
+                                           "args": call.arguments})
+                    ok, output = registry.call(call.name, call.arguments)
+                    self._tool_event.emit({"phase": "done", "name": call.name,
+                                           "ok": ok, "output": output})
+                    messages.append(result.tool_message(call.id, output))
             else:
-                reply = provider.chat(messages)
+                final = "（工具调用轮数已达上限，先把目前的结果给你，可以继续追问。）"
         except Exception as exc:
             log.warning("模型调用失败：%s", exc)
             self._chat_reply.emit(f"{_FAILED_PREFIX}{exc}")
             return
-        self._chat_reply.emit(reply or "")
+        self._chat_reply.emit(final or "")
 
     def _on_chat_delta(self, chunk: str) -> None:
         self._stream_text.append(chunk)
@@ -681,7 +810,78 @@ class MainWindow(QWidget):
         self.chat_display.insertPlainText(chunk)
         self._scroll_to_end()
 
+    # ---------- 工具调用 --------------------------------------------------
+    def _confirm_tool_call(self, name: str, args: dict, summary: str) -> bool:
+        """在后台线程里被调用：把确认请求丢到界面线程，等用户决定。"""
+        request = ToolApproval(name, args, summary)
+        self._confirm_request.emit(request)
+        if not request.wait(180):
+            log.warning("等待用户确认超时，按拒绝处理：%s", name)
+            return False
+        return request.approved
+
+    def _handle_confirm(self, request: ToolApproval) -> None:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Agent 要执行有副作用的操作")
+        box.setText(request.summary)
+        box.setInformativeText("是否允许本次执行？拒绝后模型会收到「用户已拒绝」。")
+        box.setDetailedText(json.dumps(request.args, ensure_ascii=False, indent=2))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        request.decide(box.exec() == QMessageBox.Yes)
+
+    def _on_tool_event(self, event: dict) -> None:
+        phase = event.get("phase")
+        sid = self._stream_session
+        if not sid:
+            return
+        if phase == "start":
+            args = event.get("args") or {}
+            detail = self._describe_tool_args(args)
+            text = f"🔧 调用 {event.get('name')}{detail}"
+        elif phase == "done":
+            marker = "✓" if event.get("ok") else "✗"
+            output = " ".join(str(event.get("output") or "").split())
+            if len(output) > _TOOL_SUMMARY_CHARS:
+                output = output[:_TOOL_SUMMARY_CHARS] + "…"
+            text = f"{marker} {event.get('name')}：{output}"
+        else:  # note：模型在调用工具前说的话，交给流式渲染
+            return
+        self._store_and_show(sid, {"direction": "tool", "content": text})
+        # 工具过程之后模型的输出另起一段，避免与工具前的文字粘在一起
+        self._stream_rendered = False
+
+    @staticmethod
+    def _describe_tool_args(args: dict) -> str:
+        if not isinstance(args, dict):
+            return ""
+        for key in ("path", "query", "command", "contact"):
+            if args.get(key):
+                value = " ".join(str(args[key]).split())
+                if len(value) > 80:
+                    value = value[:80] + "…"
+                return f"（{key}={value}）"
+        if not args:
+            return ""
+        brief = json.dumps(args, ensure_ascii=False)
+        return f"（{brief[:80]}）" if brief else ""
+
     def _append_reply(self, reply: str) -> None:
+        try:
+            self._finish_reply(reply)
+        except Exception:
+            log.exception("渲染模型回复失败")
+        finally:
+            self._stream_text = []
+            self._stream_session = None
+            self._stream_rendered = False
+            self._chat_busy = False
+            self.send_btn.setEnabled(True)
+            self._refresh_model_label()
+            self._reload_topics()
+
+    def _finish_reply(self, reply: str) -> None:
         sid = self._stream_session
         failed = reply.startswith(_FAILED_PREFIX)
         streamed = "".join(self._stream_text)
@@ -689,31 +889,36 @@ class MainWindow(QWidget):
         if failed:
             reply = reply[len(_FAILED_PREFIX):]
             if streamed:
-                # 已经流出部分内容，保留它，错误单独提示
-                self._store_and_show(sid, {"direction": "assistant", "content": streamed})
-                self._store_and_show(sid, {"direction": "assistant",
-                                           "content": f"[生成中断] {reply}"})
+                self._save_reply(sid, streamed)
+                self._save_reply(sid, f"[生成中断] {reply}")
             else:
-                self._store_and_show(sid, {"direction": "assistant",
-                                           "content": f"[调用失败] {reply}"})
+                self._save_reply(sid, f"[调用失败] {reply}")
             self.set_hint(f"模型调用失败：{reply}")
-        else:
-            final = reply or streamed
-            if streamed and self._stream_rendered and self._current_session_id == sid:
-                # 流式内容已经逐字显示在界面上，这里只落盘（以完整文本为准），避免重复渲染
-                self.messages.append(sid, {"direction": "assistant", "content": final})
-                self.chat_display.moveCursor(QTextCursor.End)
-                self.chat_display.insertPlainText("\n")
-            elif final:
-                self._store_and_show(sid, {"direction": "assistant", "content": final})
+            return
 
-        self._stream_text = []
-        self._stream_session = None
-        self._stream_rendered = False
-        self._chat_busy = False
-        self.send_btn.setEnabled(True)
-        self._refresh_model_label()
-        self._reload_topics()
+        final = reply or streamed
+        if not final.strip():
+            # 流式解析过但一个字都没有：必须让用户看见，而不是「点了发送没反应」
+            self._save_reply(sid, "[模型返回为空] 请检查模型配置或稍后重试。")
+            self.set_hint("模型返回了空内容。")
+            return
+        self._save_reply(sid, final)
+
+    def _save_reply(self, session_id: str | None, content: str) -> None:
+        """助手回复落盘并（按需要）渲染。话题已被删除时丢弃并提示。"""
+        if not session_id or not self.config.find_session(session_id):
+            log.info("话题已不存在，丢弃本次回复")
+            self.set_hint("该话题已被删除，本次回复未保存。")
+            return
+        if self._stream_rendered and self._current_session_id == session_id:
+            # 流式内容已经逐字显示在界面上，这里只落盘，避免重复渲染
+            record = self.messages.append(session_id, {"direction": "assistant",
+                                                      "content": content})
+        else:
+            record = self._store_and_show(session_id, {"direction": "assistant",
+                                                       "content": content})
+        if record.get("_unsaved"):
+            self.set_hint(f"消息未能写入磁盘：{self.messages.last_error}")
 
     def _store_and_show(self, session_id: str, msg: dict, render: bool | None = None) -> dict:
         record = self.messages.append(session_id, msg)
@@ -722,10 +927,13 @@ class MainWindow(QWidget):
         if render:
             self._append_message_html(record)
             self._scroll_to_end()
+        if record.get("_unsaved"):
+            self.set_hint(f"消息未能写入磁盘：{self.messages.last_error}")
         return record
 
     def _render_topic_messages(self) -> None:
         self.chat_display.clear()
+        self._stream_rendered = False  # 重绘后必须复位，否则回复会因「已渲染」被跳过
         sid = self._current_session_id or ""
         for m in self.messages.load(sid):
             self._append_message_html(m)
@@ -741,6 +949,13 @@ class MainWindow(QWidget):
         img = m.get("img")
         ts = (m.get("ts") or "")[11:16]
         prefix = f'<span style="color:#888">{ts}</span> ' if ts else ""
+
+        if direction == "tool":
+            html = f'<p><span style="color:#8A8A8A">{prefix}{escape(content)}</span></p>'
+            self.chat_display.moveCursor(QTextCursor.End)
+            self.chat_display.insertHtml(html)
+            self.chat_display.insertPlainText("\n")
+            return
 
         if direction == "out":
             head = f"{prefix}<b>我 → {escape(name)}</b>"
@@ -778,21 +993,64 @@ class MainWindow(QWidget):
         return "\n".join(parts)
 
     # ---------- 微信监听 --------------------------------------------------
-    def _maybe_autostart_wechat(self) -> None:
-        if self.wechat.enabled() and self.wechat.installed():
-            try:
+    def _init_wechat_async(self) -> None:
+        """wxauto 的导入会初始化 UIA，可能耗时很久甚至卡住，所以一律放后台线程。"""
+        if self.wechat.installed_checked():
+            return
+        self._wechat_detecting = True
+        self.wechat_status_label.setText("微信监听：检测中…")
+        self.wechat_toggle_btn.setEnabled(False)
+        threading.Thread(target=self._wechat_init_worker, name="wx-init",
+                         daemon=True).start()
+        QTimer.singleShot(30_000, self._on_wechat_detect_timeout)
+
+    def _wechat_init_worker(self) -> None:
+        try:
+            installed = self.wechat.installed()
+            if installed and self.wechat.enabled():
                 self.wechat.set_knowledge(self.knowledge)
                 self.wechat.start_listening(self._wechat_event.emit)
-            except Exception as exc:
-                log.warning("微信自动监听启动失败：%s", exc)
-                self.set_hint(f"微信监听启动失败：{exc}")
-            self._update_wechat_status()
+        except Exception as exc:
+            log.warning("微信初始化失败：%s", exc)
+        finally:
+            self._wechat_detected.emit(self.wechat.installed())
+
+    def _on_wechat_detected(self, installed: bool) -> None:
+        self._wechat_detecting = False
+        if not installed:
+            self.set_hint("未检测到 wxauto：安装后点「重新检测 wxauto」即可，不必重启。")
+        elif self.wechat.listening:
+            self.set_hint("微信监听运行中。")
+        elif self.wechat.enabled():
+            note = self.wechat.status().get("note") or "微信未登录"
+            self.set_hint(f"微信监听未启动：{note}")
+        self._update_wechat_status()
+
+    def _on_wechat_detect_timeout(self) -> None:
+        """后台线程迟迟没返回时给用户一个说法，别让按钮一直禁用。"""
+        if not self._wechat_detecting:
+            return
+        self._wechat_detecting = False
+        log.warning("wxauto 检测超过 30 秒仍未返回")
+        self.set_hint("wxauto 检测超时（首次加载可能较慢，或被安全软件拦截）。"
+                      "可稍后点「重新检测 wxauto」。")
+        self._update_wechat_status()
 
     def _toggle_wechat_listening(self) -> None:
+        if self._wechat_detecting:
+            self.set_hint("正在检测 wxauto，请稍候再点击。")
+            return
         if not self.wechat.installed():
+            # 允许装完 wxauto 后不必重启
+            if self.wechat.recheck_installed():
+                self._update_wechat_status()
+                self.set_hint("已检测到 wxauto，可以启动微信监听了。")
+                return
             QMessageBox.information(
                 self, "微信未接入",
-                "请先安装 wxauto（pip install wxauto4 或 wxautox4）并登录微信 PC 版。"
+                "未检测到 wxauto 模块。\n\n请先执行：\n"
+                "  pip install wxauto4\n（或 Plus 版 wxautox4）\n"
+                "然后登录微信 PC 版并回到这里点击「启动微信监听」。"
             )
             return
         if self.wechat.listening:
@@ -800,28 +1058,60 @@ class MainWindow(QWidget):
             self.config.update_section("wechat", enabled=False)
             self.config.set_skill_enabled("wechat", False)
         else:
+            if not self.apply_wechat_skill(True):
+                return
+        self._update_wechat_status()
+
+    def apply_wechat_skill(self, enabled: bool) -> bool:
+        """设置页切换「微信消息接入」时调用：立即启动/停止监听，返回是否成功。"""
+        if enabled:
+            if not self.wechat.installed() and not self.wechat.recheck_installed():
+                QMessageBox.information(
+                    self, "微信未接入",
+                    "未检测到 wxauto 模块。请先执行 pip install wxauto4"
+                    "（或 wxautox4），并登录微信 PC 版。"
+                )
+                return False
             try:
                 self.wechat.set_knowledge(self.knowledge)
-                self.wechat.start_listening(self._wechat_event.emit)
+                if not self.wechat.start_listening(self._wechat_event.emit):
+                    raise RuntimeError(self.wechat.status().get("last_error")
+                                       or "启动监听失败")
                 self.config.update_section("wechat", enabled=True)
                 self.config.set_skill_enabled("wechat", True)
             except Exception as exc:
                 log.warning("启动微信监听失败：%s", exc)
                 QMessageBox.warning(self, "微信启动失败", str(exc))
+                return False
+        elif self.wechat.listening:
+            self.wechat.stop_listening()
+            self.config.update_section("wechat", enabled=False)
+            self.config.set_skill_enabled("wechat", False)
         self._update_wechat_status()
+        return True
 
     def _update_wechat_status(self) -> None:
+        if self._wechat_detecting:
+            self.wechat_status_label.setText("微信监听：检测中…")
+            self.wechat_toggle_btn.setEnabled(False)
+            self.wechat_toggle_btn.setText("启动微信监听")
+            return
         st = self.wechat.status()
         if not st.get("installed"):
-            self.wechat_status_label.setText("微信监听：未安装")
-            self.wechat_toggle_btn.setEnabled(False)
+            self.wechat_status_label.setText("微信监听：未安装 wxauto")
+            self.wechat_toggle_btn.setEnabled(True)
+            self.wechat_toggle_btn.setText("重新检测 wxauto")
             return
         self.wechat_toggle_btn.setEnabled(True)
         if self.wechat.listening:
             if st.get("last_error"):
                 self.wechat_status_label.setText("微信监听：异常")
-                self.set_hint(st["last_error"])
+                if st["last_error"] != self._last_wechat_error:
+                    # 只在错误变化时提示一次，避免每 5 秒刷掉别的提示
+                    self._last_wechat_error = st["last_error"]
+                    self.set_hint(st["last_error"])
             else:
+                self._last_wechat_error = ""
                 last = (st.get("last_message_at") or "")[11:19]
                 extra = f"（最近消息 {last}）" if last else ""
                 self.wechat_status_label.setText(f"微信监听：运行中{extra}")
@@ -835,15 +1125,12 @@ class MainWindow(QWidget):
         chat = msg.get("chat") or ""
         content = msg.get("content") or ""
         mtype = msg.get("type") or "text"
+        img = msg.get("img")  # 图片已在监听线程下载完成
 
         if direction == "out":
             contact = chat or msg.get("sender") or "微信"
         else:
             contact = msg.get("sender") or chat or "微信"
-
-        img = None
-        if "image" in str(mtype).lower():
-            img = self.wechat.download_media(msg.get("_obj"))
 
         project_id = self.wechat.project_for_contact(contact)
         sid = self._ensure_contact_topic(contact, project_id)
@@ -878,11 +1165,23 @@ class MainWindow(QWidget):
             wechat=self.wechat, knowledge=self.knowledge,
             scheduler=self.scheduler, messages=self.messages,
             current_project=self._project_name(self._current_project_id),
+            wechat_switch=self.apply_wechat_skill,
         )
         dlg.exec()
+        # 设置里可能恢复了备份、改了技能或删了模型：整体刷新一次
+        if dlg.data_changed:
+            self.messages.reload()
+            self._current_session_id = None
+            self._stream_rendered = False
+            self.chat_display.clear()
+            self.set_hint("已从备份恢复数据，界面已刷新。")
+        self._refresh_projects()
+        self._reload_topics()
+        self._reload_docs()
         self._refresh_model_label()
         self._update_wechat_status()
-        self._reload_docs()
+        if dlg.data_changed:
+            self._render_topic_messages()
 
     # ---------- 窗口 / 托盘 -----------------------------------------------
     def closeEvent(self, event) -> None:
