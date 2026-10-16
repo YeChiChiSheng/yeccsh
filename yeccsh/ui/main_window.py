@@ -58,6 +58,7 @@ class MainWindow(QWidget):
     _wechat_detected = Signal(bool)
     _tool_event = Signal(dict)
     _confirm_request = Signal(object)
+    _reindex_done = Signal(dict)
 
     def __init__(self, config: Config, services: dict, scheduler: TaskScheduler,
                  parent=None):
@@ -125,6 +126,7 @@ class MainWindow(QWidget):
         self._reload_docs()
         self._init_wechat_async()
         self._update_wechat_status()
+        self._maybe_announce_tools()
 
         if config.load_error:
             self.set_hint(f"配置已重置：{config.load_error}")
@@ -627,9 +629,31 @@ class MainWindow(QWidget):
                                 "未能抽取到正文，可能是扫描件或缺少解析库。")
 
     def _reindex_all(self) -> None:
-        stats = self.knowledge.reindex_all()
+        """批量重建索引：几百份 PDF 要跑几分钟，必须放后台线程。"""
+        if getattr(self, "_reindexing", False):
+            self.set_hint("正在重建索引，请稍候…")
+            return
+        self._reindexing = True
+        self.set_hint("正在重建未索引文档的正文索引，期间可以继续用其它功能…")
+        threading.Thread(target=self._reindex_all_worker, name="reindex",
+                         daemon=True).start()
+
+    def _reindex_all_worker(self) -> None:
+        try:
+            stats = self.knowledge.reindex_all()
+        except Exception as exc:
+            log.exception("批量重建索引失败")
+            stats = {"total": 0, "done": 0, "failed": 0, "error": str(exc)}
+        self._reindex_done.emit(stats)
+
+    def _on_reindex_done(self, stats: dict) -> None:
+        self._reindexing = False
         self._reload_docs()
-        if not stats["total"]:
+        self.set_hint("")
+        if stats.get("error"):
+            QMessageBox.critical(self, "重建失败", stats["error"])
+            return
+        if not stats.get("total"):
             QMessageBox.information(self, "无需重建", "所有文档都已建立正文索引。")
             return
         QMessageBox.information(
@@ -721,17 +745,14 @@ class MainWindow(QWidget):
             self._stream_session = sid
             self._stream_rendered = False
 
-            context = ""
-            if self.knowledge.enabled():
-                context = self._build_context(self.knowledge.search(text, limit=3))
-            history = self._history_messages(sid, drop_last=True)
             registry = build_registry(
                 self.config, knowledge=self.knowledge, wechat=self.wechat,
                 confirmer=self._confirm_tool_call,
             )
+            # 知识库检索与历史组装都要读磁盘，交给工作线程做，避免卡住界面
             threading.Thread(
                 target=self._run_chat,
-                args=(provider, text, context, history, registry),
+                args=(provider, text, None, None, registry),
                 name="chat", daemon=True,
             ).start()
         except Exception as exc:
@@ -742,9 +763,40 @@ class MainWindow(QWidget):
             self._refresh_model_label()
             self.set_hint(f"发送失败：{exc}")
 
-    def _run_chat(self, provider, text: str, context: str, history: list[dict],
-                  registry=None) -> None:
-        """后台线程：多轮工具调用循环，直到模型给出最终回答。"""
+    def _run_chat(self, provider, text: str, context: str | None = None,
+                  history: list[dict] | None = None, registry=None) -> None:
+        """后台线程入口。
+
+        整体包在 try 里：无论哪一步出问题（组装上下文、取工具清单、调模型），
+        都必须回一个信号，否则界面的发送按钮会永久卡在「生成中」。
+        """
+        try:
+            final = self._compose_and_run(provider, text, context, history, registry)
+        except Exception as exc:
+            log.warning("模型调用失败：%s", exc)
+            self._chat_reply.emit(f"{_FAILED_PREFIX}{exc}")
+            return
+        self._chat_reply.emit(final or "")
+
+    def _compose_and_run(self, provider, text: str, context: str | None,
+                         history: list[dict] | None, registry) -> str:
+        """按需组装上下文，然后跑工具循环，返回要展示给用户的文本。"""
+        session_id = self._stream_session or ""
+        if context is None:
+            context = ""
+            if self.knowledge.enabled():
+                try:
+                    context = self._build_context(self.knowledge.search(text, limit=3))
+                except Exception:
+                    log.exception("知识库检索失败")
+        if history is None:
+            try:
+                history = (self._history_messages(session_id, drop_last=True)
+                           if session_id else [])
+            except Exception:
+                log.exception("读取对话历史失败")
+                history = []
+
         messages: list[dict] = []
         if context:
             messages.append({
@@ -758,45 +810,68 @@ class MainWindow(QWidget):
         rounds = 0
         if registry is not None and registry.tools_enabled() \
                 and hasattr(provider, "chat_with_tools"):
-            tools = registry.specs()
-            if tools:
-                rounds = registry.max_rounds()
-                messages.insert(0, {
-                    "role": "system",
-                    "content": (
-                        "你可以调用工具来查看用户的本地文件、知识库与活动记录。"
-                        "需要事实依据时先调用工具，不要凭空猜测；"
-                        "有副作用的操作需要用户确认，被拒绝时应如实说明。"
-                    ),
-                })
+            rounds = registry.max_rounds()
+            if rounds > 0:  # 轮数上限为 0 表示「不允许调用工具」：连清单都不发
+                tools = registry.specs()
+                if tools:
+                    messages.insert(0, {
+                        "role": "system",
+                        "content": (
+                            "你可以调用工具来查看用户的本地文件、知识库与活动记录。"
+                            "需要事实依据时先调用工具，不要凭空猜测；"
+                            "有副作用的操作需要用户确认，被拒绝时应如实说明。"
+                        ),
+                    })
         if not tools:
             tools = None
+            rounds = 0
 
         stream_cb = self._chat_delta.emit if self.config.chat_stream() else None
-        final = ""
-        try:
-            for _ in range(rounds + 1):
-                result = provider.chat_with_tools(messages, on_delta=stream_cb, tools=tools)
-                if not result.tool_calls:
-                    final = result.content
-                    break
-                messages.append(result.assistant_message())
-                if result.content.strip():
-                    self._tool_event.emit({"phase": "note", "text": result.content})
-                for call in result.tool_calls:
+        return self._tool_loop(provider, messages, tools, rounds, registry, stream_cb)
+
+    def _tool_loop(self, provider, messages: list[dict], tools, rounds: int,
+                   registry, stream_cb, output_budget: int = 24000) -> str:
+        """多轮工具调用循环，返回要展示给用户的文本。
+
+        - 配额用尽的那一轮**不再执行工具**，免得用户白白确认一堆操作；
+        - 相同的 (工具, 参数) 只执行一次，重复调用直接复用结果；
+        - 工具输出有总预算，防止上下文与费用线性膨胀。
+        """
+        memo: dict[str, tuple[bool, str]] = {}
+        budget = output_budget
+        limit_note = "（工具调用轮数已达上限，先把目前的结果给你；可以继续追问。）"
+
+        for round_index in range(rounds + 1):
+            last_round = round_index >= rounds
+            result = provider.chat_with_tools(messages, on_delta=stream_cb, tools=tools)
+            if not result.tool_calls:
+                return result.content
+            if last_round:
+                text = (result.content or "").strip()
+                return f"{text}\n{limit_note}" if text else limit_note
+
+            messages.append(result.assistant_message())
+            if result.content.strip():
+                self._tool_event.emit({"phase": "note", "text": result.content})
+            for call in result.tool_calls:
+                key = f"{call.name}:{json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)}"
+                if key in memo:
+                    _, output = memo[key]
+                    output = "（同一调用本轮已执行过，复用结果）\n" + output
+                else:
                     self._tool_event.emit({"phase": "start", "name": call.name,
                                            "args": call.arguments})
                     ok, output = registry.call(call.name, call.arguments)
                     self._tool_event.emit({"phase": "done", "name": call.name,
                                            "ok": ok, "output": output})
-                    messages.append(result.tool_message(call.id, output))
-            else:
-                final = "（工具调用轮数已达上限，先把目前的结果给你，可以继续追问。）"
-        except Exception as exc:
-            log.warning("模型调用失败：%s", exc)
-            self._chat_reply.emit(f"{_FAILED_PREFIX}{exc}")
-            return
-        self._chat_reply.emit(final or "")
+                    memo[key] = (ok, output)
+                if len(output) > budget:
+                    output = output[:max(0, budget)] + "…（工具输出预算已用尽）"
+                    budget = 0
+                else:
+                    budget -= len(output)
+                messages.append(result.tool_message(call.id, output))
+        return limit_note
 
     def _on_chat_delta(self, chunk: str) -> None:
         self._stream_text.append(chunk)
@@ -814,27 +889,53 @@ class MainWindow(QWidget):
     def _confirm_tool_call(self, name: str, args: dict, summary: str) -> bool:
         """在后台线程里被调用：把确认请求丢到界面线程，等用户决定。"""
         request = ToolApproval(name, args, summary)
-        self._confirm_request.emit(request)
-        if not request.wait(180):
+        try:
+            self._confirm_request.emit(request)
+        except RuntimeError:
+            log.warning("窗口已销毁，无法确认 %s", name)
+            return False
+        if not request.wait():
+            request.mark_timeout()
             log.warning("等待用户确认超时，按拒绝处理：%s", name)
+            return False
+        if request.timed_out:
+            log.info("确认已被界面超时关闭：%s", name)
             return False
         return request.approved
 
     def _handle_confirm(self, request: ToolApproval) -> None:
+        if request.settled:
+            return  # 过期请求（后台线程已经放弃等待）不再弹框
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
         box.setWindowTitle("Agent 要执行有副作用的操作")
         box.setText(request.summary)
-        box.setInformativeText("是否允许本次执行？拒绝后模型会收到「用户已拒绝」。")
+        box.setInformativeText(
+            f"是否允许本次执行？（{int(request.timeout)} 秒内未响应会自动按拒绝处理）"
+        )
         box.setDetailedText(json.dumps(request.args, ensure_ascii=False, indent=2))
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.setDefaultButton(QMessageBox.No)
-        request.decide(box.exec() == QMessageBox.Yes)
+        # 超时由界面线程主动关框：否则后台线程早已放弃，对话框却一直挂着，
+        # 用户后来点「是」也不会生效
+        timer = QTimer(box)
+        timer.setSingleShot(True)
+        timer.timeout.connect(box.reject)
+        timer.start(int(request.timeout * 1000))
+        try:
+            result = box.exec()
+        finally:
+            timer.stop()
+        if not request.decide(result == QMessageBox.Yes):
+            log.info("确认结果已过期（后台线程已按超时处理）：%s", request.name)
 
     def _on_tool_event(self, event: dict) -> None:
         phase = event.get("phase")
         sid = self._stream_session
         if not sid:
+            return
+        if phase == "note":
+            self._on_tool_note(sid, event.get("text") or "")
             return
         if phase == "start":
             args = event.get("args") or {}
@@ -846,10 +947,21 @@ class MainWindow(QWidget):
             if len(output) > _TOOL_SUMMARY_CHARS:
                 output = output[:_TOOL_SUMMARY_CHARS] + "…"
             text = f"{marker} {event.get('name')}：{output}"
-        else:  # note：模型在调用工具前说的话，交给流式渲染
+        else:  # note：模型在调用工具前说的话（见下方单独处理）
             return
         self._store_and_show(sid, {"direction": "tool", "content": text})
         # 工具过程之后模型的输出另起一段，避免与工具前的文字粘在一起
+        self._stream_rendered = False
+
+    def _on_tool_note(self, sid: str, text: str) -> None:
+        """模型在调用工具前说的话：补一条记录，保证切话题/重启后还在。"""
+        content = " ".join(str(text or "").split())
+        if not content:
+            return
+        # 流式模式且当前正显示这个话题时，内容已经逐字出现过了，只落盘不重复渲染
+        show = not (self._stream_rendered and self._current_session_id == sid)
+        self._store_and_show(sid, {"direction": "assistant", "content": content},
+                             render=show)
         self._stream_rendered = False
 
     @staticmethod
@@ -910,8 +1022,13 @@ class MainWindow(QWidget):
             log.info("话题已不存在，丢弃本次回复")
             self.set_hint("该话题已被删除，本次回复未保存。")
             return
-        if self._stream_rendered and self._current_session_id == session_id:
-            # 流式内容已经逐字显示在界面上，这里只落盘，避免重复渲染
+        streamed = "".join(self._stream_text)
+        # 只有内容确实等于界面上已渲染的流式文本时才跳过渲染；
+        # 否则「轮数已达上限」这类本地生成的收尾文案会被静默吞掉，用户什么都看不到
+        already_shown = (self._stream_rendered
+                         and self._current_session_id == session_id
+                         and content == streamed)
+        if already_shown:
             record = self.messages.append(session_id, {"direction": "assistant",
                                                       "content": content})
         else:
@@ -992,6 +1109,30 @@ class MainWindow(QWidget):
                 parts.append(f"《{title}》（仅文件名匹配，无正文片段）")
         return "\n".join(parts)
 
+    # ---------- 工具权限告知 ----------------------------------------------
+    def _maybe_announce_tools(self) -> None:
+        """首次启用工具时明确告知权限范围，避免用户不知情地让模型读到文件。"""
+        from pathlib import Path
+
+        section = self.config.section("tools")
+        if not section.get("enabled", True) or section.get("notice_shown"):
+            return
+        workdir = section.get("workdir") or str(Path.home())
+        readable = [k for k in ("list_dir", "read_file", "search_knowledge",
+                                "list_projects", "recent_activity")
+                    if section.get(k, True)]
+        writable = [k for k in ("write_file", "run_command", "send_wechat_message")
+                    if section.get(k, False)]
+        text = (f"Agent 工具已启用：模型可调用 {'、'.join(readable)}；"
+                f"文件范围限于 {workdir}。")
+        if writable:
+            text += f" 另已开启需逐次确认的工具：{'、'.join(writable)}。"
+        text += " 可在 设置 → Agent 工具 中调整。"
+        log.info("%s", text)
+        self.set_hint(text)
+        self.config.update_section("tools", notice_shown=True)
+        self.config.save()
+
     # ---------- 微信监听 --------------------------------------------------
     def _init_wechat_async(self) -> None:
         """wxauto 的导入会初始化 UIA，可能耗时很久甚至卡住，所以一律放后台线程。"""
@@ -1013,7 +1154,11 @@ class MainWindow(QWidget):
         except Exception as exc:
             log.warning("微信初始化失败：%s", exc)
         finally:
-            self._wechat_detected.emit(self.wechat.installed())
+            try:
+                self._wechat_detected.emit(self.wechat.installed())
+            except RuntimeError:
+                # 窗口已销毁（用户在探测期间退出了应用），不必回传状态
+                log.debug("微信探测结束时窗口已销毁，跳过状态回传")
 
     def _on_wechat_detected(self, installed: bool) -> None:
         self._wechat_detecting = False

@@ -36,6 +36,7 @@ DEFAULTS: dict[str, Any] = {
         "dir": "",             # 空 = 默认 %APPDATA%/yeccsh/backups
         "retention_months": 12,
         "auto_backup": True,
+        "include_knowledge": True,   # 备份是否包含知识库原件（文件很大时可关掉）
     },
     "privacy": {
         # 关闭后不再把消息正文写进活动日志（消息本身仍会保存到话题记录）
@@ -47,6 +48,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "tools": {
         "enabled": True,       # 总开关：关掉后模型只能聊天
+        "notice_shown": False,  # 是否已向用户说明过工具权限范围
         "list_dir": True,      # 只读类工具（默认开启）
         "read_file": True,
         "search_knowledge": True,
@@ -83,18 +85,14 @@ class Config:
         self._ensure_skills()
 
     def _ensure_skills(self) -> None:
-        """补齐默认技能项（旧配置里的技能列表会整体覆盖默认值，缺项在这里补上）。"""
-        skills = self._data.get("skills")
-        if not isinstance(skills, list):
-            skills = []
-        known = {s.get("id") for s in skills if isinstance(s, dict)}
-        added = False
+        """补齐默认技能项，并顺手清掉历史脏数据（非 dict 的元素）。"""
+        raw = self._data.get("skills")
+        skills = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+        known = {s.get("id") for s in skills}
         for default_skill in DEFAULTS["skills"]:
             if default_skill["id"] not in known:
                 skills.append(dict(default_skill))
-                added = True
-        if added or self._data.get("skills") is not skills:
-            self._data["skills"] = skills
+        self._data["skills"] = skills
 
     # ---- 载入 / 保存 -------------------------------------------------
     def _load(self) -> dict[str, Any]:
@@ -192,12 +190,14 @@ class Config:
     # ---- 技能 ---------------------------------------------------------
     def skill_enabled(self, skill_id: str, default: bool = True) -> bool:
         for s in self._data.get("skills") or []:
+            if not isinstance(s, dict):
+                continue  # 历史脏数据（字符串元素）不能让设置页/调度器崩掉
             if s.get("id") == skill_id:
                 return bool(s.get("enabled", default))
         return default
 
     def set_skill_enabled(self, skill_id: str, enabled: bool) -> None:
-        skills = list(self._data.get("skills") or [])
+        skills = [s for s in (self._data.get("skills") or []) if isinstance(s, dict)]
         found = False
         for s in skills:
             if s.get("id") == skill_id:

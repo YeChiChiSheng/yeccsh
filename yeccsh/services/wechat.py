@@ -297,6 +297,29 @@ class WeChatService:
                     self._thread = None
         log.info("微信监听已停止")
 
+    def send_message(self, contact: str, text: str) -> None:
+        """给微信联系人发一条消息（供 Agent 工具调用）。失败抛 RuntimeError。"""
+        if not contact or not text:
+            raise RuntimeError("联系人和内容都不能为空")
+        if not self.installed():
+            raise RuntimeError("未安装 wxauto，无法发送微信消息")
+        if not self._wx and not self.start():
+            raise RuntimeError(self.status().get("note") or "微信未登录")
+        wx = self._wx
+        try:
+            if not hasattr(wx, "SendMsg"):
+                raise RuntimeError("当前 wxauto 版本不支持发送消息")
+            try:
+                wx.SendMsg(text, contact)
+            except TypeError:
+                wx.ChatWith(contact)
+                wx.SendMsg(text)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"发送失败：{exc}") from exc
+        log.info("已发送微信消息给 %s", contact)
+
     def _dispatch(self, msg: dict) -> None:
         self._last_message_at = datetime.now().isoformat(timespec="seconds")
         if msg.get("type") == "image" and not msg.get("img"):

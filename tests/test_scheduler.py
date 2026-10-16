@@ -111,7 +111,8 @@ def test_catch_up_backs_up_when_missing_today(config, scheduler, frozen):
     assert BackupService(config).list_backups(), "今天没备份过时应补做一次"
 
 
-def test_catch_up_does_not_backup_twice(config, scheduler, frozen):
+def test_catch_up_does_not_backup_twice(config, scheduler):
+    """今天已经有备份时不再补做（用真实时间：文件名里的日期戳才是判据）。"""
     backup = BackupService(config)
     backup.backup_today("auto")
     before = len(backup.list_backups())

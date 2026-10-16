@@ -19,8 +19,8 @@ log = logging.getLogger(__name__)
 
 # 由技能开关控制的 job id
 JOB_IDS = ("daily_log", "auto_backup", "weekly_summary", "monthly_summary")
-# 补做日报时向前回溯的天数上限
-_BACKFILL_DAYS = 7
+# 补做日报时向前回溯的天数上限（出差回来也能把缺的日报补齐）
+_BACKFILL_DAYS = 30
 
 
 def _sunday_reference(now: datetime) -> datetime:
@@ -130,37 +130,49 @@ class TaskScheduler:
             log.exception("补做定时任务失败")
 
     def _backfill_daily(self, projects: list[dict], now: datetime) -> None:
-        """补出「有活动但缺日报」的历史日期，并刷新昨天的日报（纳入 18:00 之后的活动）。"""
+        """补出「有活动但缺日报」的历史日期，并刷新昨天的日报（纳入 18:00 之后的活动）。
+
+        一次性读取最近 _BACKFILL_DAYS 天的活动，避免逐天全量扫描日志文件。
+        """
+        earliest = datetime.combine((now - timedelta(days=_BACKFILL_DAYS)).date(), time.min)
+        try:
+            entries = activity.read_activities(since=earliest.isoformat(),
+                                               until=now.isoformat())
+        except Exception as exc:
+            log.warning("读取最近 %d 天的活动记录失败：%s", _BACKFILL_DAYS, exc)
+            return
+        days_with_activity = {(e.get("ts") or "")[:10] for e in entries}
+
         for offset in range(1, _BACKFILL_DAYS + 1):
             day = (now - timedelta(days=offset)).date()
-            start = datetime.combine(day, time.min).isoformat()
-            end = datetime.combine(day, time.max).isoformat()
-            try:
-                has_activity = bool(activity.read_activities(start, end))
-            except Exception as exc:
-                log.warning("读取 %s 的活动记录失败：%s", day, exc)
+            if day.isoformat() not in days_with_activity:
                 continue
-            if not has_activity:
-                continue
-            exists = summarize.output_path("daily", day).exists()
-            if exists and offset > 1:
-                continue
-            # offset == 1（昨天）即使已有日报也重生成：当天 18:00 生成的快照不含晚间活动
+            out = summarize.output_path("daily", day)
+            if out.exists():
+                if offset > 1:
+                    continue
+                # 昨天：只有日报生成之后又有新活动时才刷新，
+                # 否则每次启动都会重写一遍并往活动日志里刷一条「生成日报」的噪音
+                try:
+                    last_ts = max((e.get("ts") or "") for e in entries
+                                  if (e.get("ts") or "")[:10] == day.isoformat())
+                    if last_ts and out.stat().st_mtime >= datetime.fromisoformat(last_ts).timestamp():
+                        continue
+                except (OSError, ValueError):
+                    pass
             log.info("补做/刷新 %s 的每日工作日志", day)
             summarize.daily_log(projects, day)
 
     def _backed_up_today(self) -> bool:
+        """今天是否已经备份过：看备份文件名里的日期戳（比 mtime 稳，
+        复制/移动过来的备份也不会被误判成「今天备份过」）。"""
         try:
             backups = BackupService(self.config).list_backups()
         except Exception as exc:
             log.warning("检查今日备份失败：%s", exc)
             return False
-        if not backups:
-            return False
-        try:
-            return datetime.fromtimestamp(backups[0].stat().st_mtime).date() == datetime.now().date()
-        except OSError:
-            return False
+        stamp = datetime.now().strftime("%Y%m%d")
+        return any(stamp in p.name for p in backups)
 
     # ---- 任务体 ----------------------------------------------------------
     def _daily(self) -> None:

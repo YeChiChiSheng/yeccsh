@@ -3,17 +3,24 @@
 安全边界：
 - 只读工具（列目录/读文件/检索知识库/查项目）默认开启；
 - 有副作用的工具（写文件/执行命令/发微信）默认关闭，开启后**每次执行前都要人工确认**；
-- 所有文件类操作的路径必须落在工作目录之内，越界直接拒绝。
+- 文件类工具的路径必须落在工作目录之内，越界直接拒绝；
+- 应用自身数据目录、默认存储根、凭据类文件与疑似密钥内容一律拒绝读取；
+- 注意：`run_command` 是真正的命令执行，工作目录只是默认目录，**不能**限制命令能碰什么。
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import signal
 import subprocess
+import tempfile
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from .. import paths
 from . import activity
 
 log = logging.getLogger(__name__)
@@ -29,6 +36,29 @@ COMMAND_TIMEOUT = 30
 READ_TOOLS = ("list_dir", "read_file", "search_knowledge", "list_projects", "recent_activity")
 WRITE_TOOLS = ("write_file", "run_command", "send_wechat_message")
 
+# 凭据类文件名：即使在工作目录内也不允许读给模型
+_SENSITIVE_NAME = re.compile(
+    r"^(\.env(\..+)?|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|"
+    r"id_rsa|id_dsa|id_ecdsa|id_ed25519|"
+    r"credentials(\.json)?|secrets?(\.json|\.ya?ml|\.toml|\.ini|\.txt)?|"
+    r"login\.data|key[34]\.db|signons\.sqlite|secring\.gpg|Local State|"
+    r".+\.(pem|key|p12|pfx|jks|keystore|ppk|token|secret|kdbx))$",
+    re.IGNORECASE,
+)
+
+# 这些目录通常整目录都是凭据
+_SENSITIVE_DIRS = (".aws", ".kube", ".docker", ".ssh", ".gnupg", ".azure")
+
+# 内容侧兜底：文件名可以随便改，真实密钥的“长相”改不了
+_SECRET_CONTENT = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{16,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\"(api_?key|access_?token|secret_?key)\"\s*:\s*\"[A-Za-z0-9_\-]{16,}\")",
+    re.IGNORECASE,
+)
+
 _DEFINITIONS: dict[str, dict] = {
     "list_dir": {
         "description": "列出工作目录内某个目录的文件与子目录（只读）",
@@ -40,7 +70,8 @@ _DEFINITIONS: dict[str, dict] = {
         },
     },
     "read_file": {
-        "description": "读取工作目录内的文本文件内容（只读，超过上限会截断）",
+        "description": ("读取工作目录内的文本文件内容（只读，超过上限会截断；"
+                        "凭据类文件与应用自身数据一律拒绝）"),
         "parameters": {
             "type": "object",
             "properties": {
@@ -89,7 +120,8 @@ _DEFINITIONS: dict[str, dict] = {
         },
     },
     "run_command": {
-        "description": "在本机执行一条命令（有副作用，需用户确认；默认超时 30 秒）",
+        "description": ("在本机执行一条命令（有副作用，需用户确认；默认超时 30 秒）。"
+                        "工作目录只是命令的默认目录，不构成沙箱，请谨慎批准。"),
         "parameters": {
             "type": "object",
             "properties": {
@@ -117,26 +149,93 @@ class ToolError(Exception):
 
 
 class ToolApproval:
-    """跨线程的确认请求：后台线程发到界面线程，等待用户点「是/否」。"""
+    """跨线程的确认请求：后台线程发到界面线程，等待用户点「是/否」。
 
-    def __init__(self, name: str, args: dict, summary: str):
+    `decide()` 是幂等的：只认第一个决定，超时由界面线程关掉对话框后调用。
+    """
+
+    def __init__(self, name: str, args: dict, summary: str, timeout: float = 180.0):
         self.name = name
         self.args = args
         self.summary = summary
+        self.timeout = timeout
         self.approved = False
+        self.timed_out = False
+        self.settled = False
         self._event = threading.Event()
 
-    def decide(self, approved: bool) -> None:
+    def decide(self, approved: bool) -> bool:
+        """记录决定。已经有结果时返回 False（说明是过期操作）。"""
+        if self.settled:
+            return False
         self.approved = bool(approved)
+        self.settled = True
+        self._event.set()
+        return True
+
+    def mark_timeout(self) -> None:
+        if self.settled:
+            return
+        self.timed_out = True
+        self.settled = True
         self._event.set()
 
-    def wait(self, timeout: float = 180.0) -> bool:
-        return self._event.wait(timeout)
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._event.wait(self.timeout if timeout is None else timeout)
 
 
 def _short(text: str, limit: int = 120) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _decode_command_output(data: bytes) -> str:
+    """命令输出在中文 Windows 上通常是 GBK。
+
+    两种编码都可能「解码成功但结果是乱码」（GBK 字节序列有时恰好是合法 UTF-8），
+    所以两个都试，取中文占比更高的那个；平手时保留 UTF-8。
+    """
+    if not data:
+        return ""
+    candidates: list[str] = []
+    for encoding in ("utf-8", "gbk"):
+        try:
+            candidates.append(data.decode(encoding))
+        except (UnicodeDecodeError, LookupError):
+            continue
+    if not candidates:
+        return data.decode("utf-8", "ignore")
+    if len(candidates) == 1:
+        return candidates[0]
+
+    def cjk_ratio(text: str) -> float:
+        if not text:
+            return 0.0
+        return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff") / len(text)
+
+    utf8_text, gbk_text = candidates[0], candidates[1]
+    return gbk_text if cjk_ratio(gbk_text) > cjk_ratio(utf8_text) + 0.1 else utf8_text
+
+
+def _kill_process_tree(pid: int) -> None:
+    """结束整棵进程树（shell=True 时 cmd.exe 的孙进程也要清掉）。"""
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       capture_output=True, timeout=10)
+        return
+    except Exception as exc:
+        log.debug("taskkill 失败（%s）：%s", pid, exc)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _looks_binary(sample: bytes) -> bool:
+    if not sample:
+        return False
+    bad = sum(1 for b in sample if b == 0 or b < 9 or 13 < b < 32)
+    return bad / len(sample) > 0.02
 
 
 class ToolRegistry:
@@ -157,18 +256,33 @@ class ToolRegistry:
         return bool(section.get(name, name in READ_TOOLS))
 
     def max_rounds(self) -> int:
+        raw = self.config.section("tools").get("max_rounds", 5)
         try:
-            return max(0, min(20, int(self.config.section("tools").get("max_rounds", 5))))
+            return max(0, min(20, int(raw)))
         except (TypeError, ValueError):
             return 5
 
     def workdir(self) -> Path:
+        """文件类工具允许操作的范围。
+
+        配置的目录不可用时**不会**静默放宽到用户主目录，而是退回应用数据目录下的
+        agent_workdir，避免沙箱范围意外变大。
+        """
         configured = str(self.config.section("tools").get("workdir") or "").strip()
-        base = Path(configured).expanduser() if configured else Path.home()
+        if configured:
+            base = Path(configured).expanduser()
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+                return base.resolve()
+            except OSError as exc:
+                log.warning("配置的工作目录不可用（%s），回退到应用数据目录：%s", configured, exc)
+                base = paths.app_data_dir() / "agent_workdir"
+        else:
+            base = Path.home()
         try:
             base.mkdir(parents=True, exist_ok=True)
         except OSError:
-            base = Path.home()
+            base = paths.app_data_dir()
         return base.resolve()
 
     def specs(self) -> list[dict]:
@@ -216,6 +330,8 @@ class ToolRegistry:
             log.warning("没有确认通道，拒绝执行有副作用的工具：%s", name)
             return False
         try:
+            if isinstance(self.confirmer, str):
+                return False
             return bool(self.confirmer(name, args, summary))
         except Exception:
             log.exception("确认流程出错，按拒绝处理")
@@ -229,7 +345,8 @@ class ToolRegistry:
             return (f"写入文件：{args.get('path')}（{mode}，{len(content)} 字）\n"
                     f"内容预览：{_short(content, 200)}")
         if name == "run_command":
-            return f"执行命令：{args.get('command')}"
+            return (f"执行命令：{args.get('command')}\n"
+                    "（工作目录只是默认目录：命令可以读写本机任意文件，包括凭据）")
         if name == "send_wechat_message":
             return (f"发送微信给「{args.get('contact')}」：\n"
                     f"{_short(args.get('text'), 200)}")
@@ -239,6 +356,10 @@ class ToolRegistry:
     def resolve(self, raw: str) -> Path:
         base = self.workdir()
         text = str(raw or ".").strip().strip('"').strip("'")
+        if text.startswith("\\\\?\\"):  # 长路径前缀会让后续比较失效，先规范化掉
+            text = text[4:]
+            if text.lower().startswith("unc\\"):
+                text = "\\\\" + text[4:]
         candidate = Path(text).expanduser()
         if not candidate.is_absolute():
             candidate = base / candidate
@@ -250,35 +371,72 @@ class ToolRegistry:
             raise ToolError(f"路径超出允许范围（仅限 {base}）")
         return resolved
 
+    def _reject_sensitive(self, target: Path, check_content: bool = False) -> None:
+        """应用自身数据、凭据类文件、疑似密钥内容都不允许交给模型。"""
+        try:
+            if target.is_relative_to(paths.app_data_dir()):
+                raise ToolError("应用自身的数据目录（配置、消息、知识库）不开放给模型读取")
+            if target.is_relative_to(paths.storage_root()):
+                raise ToolError("应用的日志/图片目录不开放给模型读取")
+        except OSError:
+            pass
+
+        if _SENSITIVE_NAME.match(target.name):
+            raise ToolError("该文件属于凭据/密钥类文件，出于安全考虑不允许读取")
+
+        lowered = {p.lower() for p in target.parts}
+        for dirname in _SENSITIVE_DIRS:
+            if dirname in lowered:
+                raise ToolError(f"该文件位于 {dirname} 目录（通常存放凭据），不允许读取")
+
+        if not check_content or not target.is_file():
+            return
+        try:
+            size = target.stat().st_size
+            if 0 < size <= 256 * 1024:
+                sample = target.read_bytes()[:8192].decode("utf-8", "ignore")
+                if _SECRET_CONTENT.search(sample):
+                    raise ToolError("文件内容疑似包含密钥/令牌，已拒绝返回给模型")
+        except OSError:
+            return
+
     # ---- 只读工具 ------------------------------------------------------
     def _do_list_dir(self, args: dict) -> str:
         target = self.resolve(args.get("path", "."))
         if not target.exists():
             raise ToolError(f"目录不存在：{target}")
         if target.is_file():
-            return f"{target.name} 是文件（{target.stat().st_size} 字节）"
-        entries = []
+            try:
+                size = target.stat().st_size
+            except OSError:
+                size = -1
+            return f"{target.name} 是文件（{size} 字节）"
+
+        entries: list[str] = []
+        truncated = False
         try:
-            for item in sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.lower())):
-                if item.is_dir():
-                    entries.append(f"[目录] {item.name}/")
-                else:
+            with os.scandir(target) as it:  # 边遍历边截断，不排序也不物化整个目录
+                for item in it:
                     try:
-                        size = item.stat().st_size
+                        if item.is_dir():
+                            entries.append(f"[目录] {item.name}/")
+                        else:
+                            entries.append(f"{item.name}  ({item.stat().st_size} 字节)")
                     except OSError:
-                        size = -1
-                    entries.append(f"{item.name}  ({size} 字节)")
-                if len(entries) >= MAX_DIR_ENTRIES:
-                    entries.append("…（还有更多，已截断）")
-                    break
+                        entries.append(item.name)
+                    if len(entries) >= MAX_DIR_ENTRIES:
+                        truncated = True
+                        break
         except OSError as exc:
             raise ToolError(f"无法列出目录：{exc}") from exc
         if not entries:
             return f"{target} 是空目录"
-        return f"{target} 下共 {len(entries)} 项：\n" + "\n".join(entries)
+        head = f"{target} 下共 {len(entries)} 项" + ("（已达显示上限，未排序）" if truncated else "") + "："
+        return head + "\n" + "\n".join(entries)
 
     def _do_read_file(self, args: dict) -> str:
         target = self.resolve(args.get("path", ""))
+        self._reject_sensitive(target, check_content=True)
         if not target.exists():
             raise ToolError(f"文件不存在：{target}")
         if not target.is_file():
@@ -293,17 +451,18 @@ class ToolRegistry:
             raw = target.read_bytes()
         except OSError as exc:
             raise ToolError(f"读取失败：{exc}") from exc
-        if b"\x00" in raw[:2048]:
+        if _looks_binary(raw[:8192]):
             raise ToolError("这是二进制文件，无法作为文本读取")
+
         text = None
-        for encoding in ("utf-8", "gbk", "utf-16"):
+        for encoding in ("utf-8", "gbk"):  # 不再无条件试 utf-16：它几乎总能“解码成功”产出乱码
             try:
                 text = raw.decode(encoding)
                 break
             except (UnicodeDecodeError, LookupError):
                 continue
         if text is None:
-            text = raw.decode("utf-8", "ignore")
+            raise ToolError("文件编码无法识别（既不是 UTF-8 也不是 GBK），无法作为文本读取")
 
         try:
             limit = int(args.get("max_chars") or MAX_READ_CHARS)
@@ -317,6 +476,8 @@ class ToolRegistry:
     def _do_search_knowledge(self, args: dict) -> str:
         if self.knowledge is None:
             raise ToolError("知识库不可用")
+        if not self.knowledge.enabled():
+            raise ToolError("用户在技能设置里关闭了知识库")
         query = str(args.get("query") or "").strip()
         if not query:
             raise ToolError("检索关键词不能为空")
@@ -358,10 +519,9 @@ class ToolRegistry:
             limit = 50
         limit = max(1, min(limit, 200))
         since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
-        entries = activity.read_activities(since=since)
+        entries = activity.read_activities(since=since, limit=limit)
         if not entries:
             return f"最近 {days} 天没有活动记录。"
-        entries = entries[-limit:]
         projects = {p.get("id"): p.get("name") for p in (self.config.get_projects() or [])}
         lines = [f"最近 {days} 天的活动（{len(entries)} 条）："]
         for e in entries:
@@ -373,6 +533,7 @@ class ToolRegistry:
     # ---- 有副作用的工具 -------------------------------------------------
     def _do_write_file(self, args: dict) -> str:
         target = self.resolve(args.get("path", ""))
+        self._reject_sensitive(target)
         if target.is_dir():
             raise ToolError("目标是目录，无法写入")
         content = str(args.get("content") or "")
@@ -382,10 +543,14 @@ class ToolRegistry:
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             if mode == "overwrite":
-                target.write_text(content, encoding="utf-8")
+                # 原子写：先写同目录临时文件再替换，中途失败不会留下半截文件
+                tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+                tmp.write_text(content, encoding="utf-8")
+                os.replace(tmp, target)
             else:
+                needs_break = target.exists() and target.stat().st_size > 0
                 with open(target, "a", encoding="utf-8") as f:
-                    if target.exists() and target.stat().st_size > 0:
+                    if needs_break:
                         f.write("\n")
                     f.write(content)
         except OSError as exc:
@@ -397,28 +562,36 @@ class ToolRegistry:
         command = str(args.get("command") or "").strip()
         if not command:
             raise ToolError("命令不能为空")
+        proc = None
         try:
-            completed = subprocess.run(
-                command, shell=True, cwd=str(self.workdir()), timeout=COMMAND_TIMEOUT,
-                capture_output=True,
-            )
-        except subprocess.TimeoutExpired:
-            activity.log_activity("system", "tool", f"Agent 执行命令超时：{_short(command, 80)}")
-            raise ToolError(f"命令执行超过 {COMMAND_TIMEOUT} 秒，已终止")
+            with tempfile.TemporaryFile() as sink:
+                # 输出直接落临时文件：一条 `dir /s C:\` 也不会把几百 MB 堆进内存
+                proc = subprocess.Popen(
+                    command, shell=True, cwd=str(self.workdir()),
+                    stdout=sink, stderr=subprocess.STDOUT,
+                )
+                try:
+                    code = proc.wait(timeout=COMMAND_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc.pid)
+                    activity.log_activity("system", "tool",
+                                          f"Agent 执行命令超时：{_short(command, 80)}")
+                    raise ToolError(f"命令执行超过 {COMMAND_TIMEOUT} 秒，已终止（含子进程）")
+                sink.seek(0)
+                raw = sink.read(MAX_OUTPUT_CHARS * 4 + 1024)
         except OSError as exc:
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree(proc.pid)
             raise ToolError(f"命令无法执行：{exc}") from exc
-        out = (completed.stdout or b"").decode("utf-8", "ignore")
-        err = (completed.stderr or b"").decode("utf-8", "ignore")
+
+        text = _decode_command_output(raw)
         activity.log_activity("system", "tool",
-                              f"Agent 执行命令（退出码 {completed.returncode}）：{_short(command, 80)}")
-        parts = [f"退出码：{completed.returncode}"]
-        if out.strip():
-            parts.append("标准输出：\n" + out[:MAX_OUTPUT_CHARS])
-        if err.strip():
-            parts.append("错误输出：\n" + err[:MAX_OUTPUT_CHARS])
-        if not out.strip() and not err.strip():
-            parts.append("（没有输出）")
-        return "\n".join(parts)
+                              f"Agent 执行命令（退出码 {code}）：{_short(command, 80)}")
+        if not text.strip():
+            return f"退出码：{code}\n（没有输出）"
+        if len(text) > MAX_OUTPUT_CHARS:
+            text = text[:MAX_OUTPUT_CHARS] + "\n…（输出已截断）"
+        return f"退出码：{code}\n输出：\n{text}"
 
     def _do_send_wechat_message(self, args: dict) -> str:
         contact = str(args.get("contact") or "").strip()
@@ -427,25 +600,10 @@ class ToolRegistry:
             raise ToolError("联系人和内容都不能为空")
         if self.wechat is None:
             raise ToolError("微信服务不可用")
-        if not self.wechat.installed():
-            raise ToolError("未安装 wxauto，无法发送微信消息")
-        if not self.wechat._wx and not self.wechat.start():
-            raise ToolError(self.wechat.status().get("note") or "微信未登录")
-
-        wx = self.wechat._wx
         try:
-            if hasattr(wx, "SendMsg"):
-                try:
-                    wx.SendMsg(text, contact)
-                except TypeError:
-                    wx.ChatWith(contact)
-                    wx.SendMsg(text)
-            else:
-                raise ToolError("当前 wxauto 版本不支持发送消息")
-        except ToolError:
-            raise
-        except Exception as exc:
-            raise ToolError(f"发送失败：{exc}") from exc
+            self.wechat.send_message(contact, text)
+        except RuntimeError as exc:
+            raise ToolError(str(exc)) from exc
         activity.log_activity("system", "tool", f"Agent 发送微信给 {contact}：{_short(text, 80)}")
         return f"已发送给「{contact}」：{_short(text, 100)}"
 

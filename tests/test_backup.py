@@ -225,3 +225,76 @@ def test_export_markdown_without_transcripts(config, backup, tmp_path):
 def test_describe_error_mentions_causes():
     text = describe_error(OSError("磁盘已满"))
     assert "磁盘已满" in text and "权限" in text
+
+
+def test_backup_can_exclude_knowledge_files(config, backup, tmp_path):
+    """知识库原件可能很大：允许关掉它们，只备份索引与其它数据。"""
+    from yeccsh.services.knowledge import KnowledgeService
+
+    doc = tmp_path / "大文档.txt"
+    doc.write_text("知识库正文内容", encoding="utf-8")
+    entry = KnowledgeService(config).add_document(doc, "default")
+
+    with zipfile.ZipFile(backup.backup_today("withkb")) as zf:
+        names = zf.namelist()
+    assert any(n.startswith("data/knowledge/") for n in names)
+    assert any(n.startswith("data/knowledge_text/") for n in names)
+
+    config.update_section("backup", include_knowledge=False)
+    with zipfile.ZipFile(backup.backup_today("withoutkb")) as zf:
+        names2 = zf.namelist()
+    assert any(n == "data/knowledge/manifest.json" for n in names2), "清单必须保留"
+    originals = [n for n in names2 if n.startswith("data/knowledge/")
+                 and n != "data/knowledge/manifest.json"]
+    assert originals == [], f"关闭后不该包含知识库原件：{originals}"
+    assert entry["name"] not in " ".join(names2)
+
+
+def test_backup_includes_knowledge_by_default(config):
+    assert config.section("backup").get("include_knowledge", True) is True
+
+
+def test_restore_leaves_no_staging_dir(config, backup, data_home):
+    """恢复走 staging 目录，成功后不能留残骸。"""
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "x"})
+    archive = backup.backup_today("t")
+    backup.restore(archive)
+    assert list(paths.app_data_dir().glob("restore_staging_*")) == []
+
+
+def test_restore_failure_keeps_original_data(config, backup, data_home, monkeypatch):
+    """回归：解压阶段失败时必须原数据毫发无损（先解压后替换）。"""
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "原始消息"})
+    archive = backup.backup_today("t")
+    store.append("s1", {"direction": "me", "content": "备份之后新增的"})
+    before = paths.messages_file().read_text(encoding="utf-8")
+
+    real_open = zipfile.ZipFile.open
+    failing = {"on": True}
+
+    def boom(self, name, mode="r", *args, **kwargs):
+        target = str(getattr(name, "filename", name))
+        if failing["on"] and mode == "r" and target.endswith("messages.jsonl"):
+            raise OSError("模拟磁盘错误")
+        return real_open(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", boom)
+    with pytest.raises(RuntimeError):
+        backup.restore(archive)
+    failing["on"] = False  # 注意：不能 undo（那会把 APPDATA 也还原成真实目录）
+
+    assert paths.messages_file().read_text(encoding="utf-8") == before, \
+        "解压失败时原数据不能被改动"
+    assert list(paths.app_data_dir().glob("restore_staging_*")) == []
+
+
+def test_restore_replaces_atomically(config, backup):
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "恢复前"})
+    archive = backup.backup_today("t")
+    store.append("s1", {"direction": "me", "content": "恢复后应消失"})
+    backup.restore(archive)
+    reopened = MessageStore()
+    assert [r["content"] for r in reopened.load("s1")] == ["恢复前"]

@@ -2,8 +2,8 @@
 
 文件位置：%APPDATA%/yeccsh/data/messages.jsonl
 - 每行一条消息，字段白名单化，保证只写入可 JSON 序列化的内容。
-- 内存里按会话惰性缓存（只保留访问过的话题），避免长年运行后整份文件常驻。
-- 清空/删除会话时流式重写文件，不依赖内存快照（防止把磁盘上更新的内容覆盖掉）。
+- 内存里按会话惰性缓存（LRU，只保留最近访问的若干话题），避免长年运行后整份文件常驻。
+- 清空/删除会话时流式重写文件，不依赖内存快照；无法解析的行原样保留，不顺手删掉。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,13 +22,15 @@ log = logging.getLogger(__name__)
 
 # 允许落盘的字段（微信原始对象等其他内容一律丢弃）
 _FIELDS = ("ts", "direction", "sender", "name", "content", "type", "img", "chat")
+# 内存里最多缓存多少个话题的消息
+_MAX_CACHED_SESSIONS = 20
 
 
 class MessageStore:
     def __init__(self, path: Path | None = None):
         self._path = Path(path) if path else paths.messages_file()
         self._lock = threading.RLock()
-        self._sessions: dict[str, list[dict[str, Any]]] = {}
+        self._sessions: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         self._counts: dict[str, int] | None = None
         self.last_error = ""
 
@@ -41,24 +44,32 @@ class MessageStore:
         record.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
         return record
 
-    def _iter_records(self):
-        """逐行迭代磁盘内容，跳过损坏行。"""
+    def _iter_lines(self):
+        """逐行产出 (原始行, 记录或 None)。None 表示该行无法解析或不合法。"""
         if not self._path.exists():
             return
         try:
             with open(self._path, "r", encoding="utf-8") as f:
                 for line in f:
-                    line = line.strip()
-                    if not line:
+                    raw = line.strip()
+                    if not raw:
                         continue
                     try:
-                        record = json.loads(line)
+                        record = json.loads(raw)
                     except (json.JSONDecodeError, ValueError):
+                        yield raw, None
                         continue
                     if isinstance(record, dict) and record.get("session_id"):
-                        yield record
+                        yield raw, record
+                    else:
+                        yield raw, None
         except OSError as exc:
             log.error("读取消息文件失败：%s", exc)
+
+    def _iter_records(self):
+        for _, record in self._iter_lines():
+            if record is not None:
+                yield record
 
     def _scan(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -76,16 +87,22 @@ class MessageStore:
             self._scan()
         return (self._counts or {}).get(sid, 0)
 
+    def _cache_session(self, session_id: str, records: list[dict[str, Any]]) -> None:
+        self._sessions[session_id] = records
+        self._sessions.move_to_end(session_id)
+        while len(self._sessions) > _MAX_CACHED_SESSIONS:
+            self._sessions.popitem(last=False)
+
     def _rewrite_without(self, session_id: str) -> int:
-        """流式重写：跳过指定会话的所有行，返回删除条数。原子替换。"""
+        """流式重写：跳过指定会话的行，其余（含无法解析的行）原样写回。原子替换。"""
         removed = 0
         tmp = self._path.with_name(f"messages.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as out:
-            for record in self._iter_records():
-                if record.get("session_id") == session_id:
+            for raw, record in self._iter_lines():
+                if record is not None and record.get("session_id") == session_id:
                     removed += 1
                     continue
-                out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                out.write(raw + "\n")
         tmp.replace(self._path)
         return removed
 
@@ -93,8 +110,8 @@ class MessageStore:
     def append(self, session_id: str, msg: dict) -> dict[str, Any]:
         """追加一条消息并立即落盘。
 
-        落盘失败时会在返回的记录里带 `_unsaved=True` 并设置 last_error，
-        调用方应据此提示用户（不要让它看起来像已保存）。
+        落盘失败时会在返回的记录里带 `_unsaved=True` 并设置 last_error；
+        这类记录不进内存缓存、也不参与计数，避免界面条数与磁盘不一致。
         """
         record = self._clean(session_id, msg)
         with self._lock:
@@ -107,9 +124,12 @@ class MessageStore:
                 self.last_error = str(exc)
                 record["_unsaved"] = True
                 log.error("消息落盘失败（会话 %s）：%s", session_id, exc)
+                return record
+
             sid = session_id or ""
             if sid in self._sessions:
                 self._sessions[sid].append(record)
+                self._sessions.move_to_end(sid)
             if self._counts is not None:
                 self._counts[sid] = self._counts.get(sid, 0) + 1
         return record
@@ -119,9 +139,10 @@ class MessageStore:
         with self._lock:
             cached = self._sessions.get(sid)
             if cached is not None:
+                self._sessions.move_to_end(sid)
                 return list(cached)
             records = [r for r in self._iter_records() if r.get("session_id") == sid]
-            self._sessions[sid] = records
+            self._cache_session(sid, records)
             if self._counts is not None:
                 self._counts[sid] = len(records)
             return list(records)

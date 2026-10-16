@@ -20,39 +20,54 @@ log = logging.getLogger(__name__)
 _SPLIT_RE = re.compile(r"[\s,，、。;；:：!！?？/\\|\-—()（）\[\]【】{}\"'“”‘’]+")
 _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
-# 索引文本缓存上限（字符数），避免一次检索把大量文档读进内存
-_CACHE_CHARS = 8_000_000
+# 索引文本缓存上限（字符数）。单份文档最多 200 万字符，这里留出十几份的空间；
+# 超限后按 LRU 淘汰，避免一次检索把整库读进内存。
+_CACHE_CHARS = 32_000_000
+
+# Windows 路径长度上限（不含长路径前缀）留出余量
+_MAX_PATH_LENGTH = 240
 
 # 清单读-改-写全程串行；微信轮询线程与 UI 线程都会入库
 _manifest_lock = threading.RLock()
 
 
 class _TextCache:
+    """带锁的 LRU 文本缓存（检索线程与 UI 线程都会碰）。"""
+
     def __init__(self, limit: int = _CACHE_CHARS):
         self._limit = limit
         self._items: OrderedDict[str, str] = OrderedDict()
         self._chars = 0
+        self._lock = threading.RLock()
 
     def get(self, key: str) -> str | None:
-        value = self._items.get(key)
-        if value is None:
-            return None
-        self._items.move_to_end(key)
-        return value
+        with self._lock:
+            value = self._items.get(key)
+            if value is None:
+                return None
+            self._items.move_to_end(key)
+            return value
 
     def put(self, key: str, value: str) -> None:
-        if key in self._items:
-            self._chars -= len(self._items.pop(key))
-        self._items[key] = value
-        self._chars += len(value)
-        while self._chars > self._limit and len(self._items) > 1:
-            _, evicted = self._items.popitem(last=False)
-            self._chars -= len(evicted)
+        with self._lock:
+            if key in self._items:
+                self._chars -= len(self._items.pop(key))
+            self._items[key] = value
+            self._chars += len(value)
+            while self._chars > self._limit and len(self._items) > 1:
+                _, evicted = self._items.popitem(last=False)
+                self._chars -= len(evicted)
 
     def drop(self, key: str) -> None:
-        value = self._items.pop(key, None)
-        if value is not None:
-            self._chars -= len(value)
+        with self._lock:
+            value = self._items.pop(key, None)
+            if value is not None:
+                self._chars -= len(value)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._chars = 0
 
 
 def tokenize(query: str, max_tokens: int = 16) -> list[str]:
@@ -82,10 +97,14 @@ class KnowledgeService:
         self._manifest_path = paths.knowledge_dir() / "manifest.json"
         self._cache = _TextCache()
         self.corrupt_backup: str = ""
-        self._migrate_manifest()
+        self.migrate()
 
     def enabled(self) -> bool:
         return self.config.skill_enabled("knowledge", True)
+
+    def reset_cache(self) -> None:
+        """丢弃正文缓存（恢复备份后必须调用，否则检索到的还是旧内容）。"""
+        self._cache.clear()
 
     # ---- 清单 ----------------------------------------------------------
     def _load_manifest(self) -> list[dict]:
@@ -95,7 +114,7 @@ class KnowledgeService:
             data = json.loads(self._manifest_path.read_text(encoding="utf-8"))
             if not isinstance(data, list):
                 raise ValueError("清单根节点不是数组")
-            return data
+            return [d for d in data if isinstance(d, dict)]
         except Exception as exc:
             # 损坏的清单绝不静默当空清单用（那会在下次保存时抹掉全部条目）
             log.error("知识库清单损坏：%s", exc)
@@ -152,34 +171,52 @@ class KnowledgeService:
             tmp.unlink(missing_ok=True)
             raise
 
-    def _migrate_manifest(self) -> None:
-        """兼容旧版本清单：补齐 id / indexed / chars 字段，使正文可检索。"""
+    def migrate(self) -> int:
+        """兼容旧版本/旧备份的清单：补齐 id、indexed、chars 字段。
+
+        公开方法：恢复备份之后也要再调一次，否则旧条目会缺 id 而后续操作报错。
+        """
+        changed = 0
         with _manifest_lock:
             manifest = self._load_manifest()
-            changed = False
             for d in manifest:
                 if not d.get("id"):
                     d["id"] = uuid.uuid4().hex[:8]
-                    changed = True
+                    changed += 1
                 if "indexed" not in d:
-                    idx = self._index_path(d["id"])
-                    d["indexed"] = idx.exists()
-                    d["chars"] = idx.stat().st_size if idx.exists() else 0
-                    if not d["indexed"]:
+                    index_path = self._index_path(d["id"])
+                    if index_path.exists():
+                        try:
+                            d["chars"] = len(index_path.read_text(encoding="utf-8", errors="ignore"))
+                            d["indexed"] = True
+                        except OSError as exc:
+                            log.warning("读取索引失败（%s）：%s", d.get("name"), exc)
+                            d["indexed"] = False
+                            d["chars"] = 0
+                    else:
+                        d["indexed"] = False
+                        d["chars"] = 0
                         d["index_note"] = "旧版本条目：尚未建立正文索引，可右键重新抽取"
-                    changed = True
+                    changed += 1
             if changed:
                 self._save_manifest(manifest)
-                log.info("知识库清单已迁移（%d 条）", len(manifest))
+                log.info("知识库清单已迁移（%d 处变更，共 %d 条）", changed, len(manifest))
+        return changed
 
     def _index_path(self, doc_id: str) -> Path:
         return paths.knowledge_text_dir() / f"{doc_id}.txt"
 
+    @staticmethod
+    def _ensure_id(entry: dict) -> bool:
+        if not entry.get("id"):
+            entry["id"] = uuid.uuid4().hex[:8]
+            return True
+        return False
+
     # ---- 入库 ----------------------------------------------------------
     def _register(self, dest: Path, project_id: str) -> dict:
-        doc_id = uuid.uuid4().hex[:8]
         entry = {
-            "id": doc_id,
+            "id": uuid.uuid4().hex[:8],
             "name": dest.name,
             "path": str(dest),
             "project_id": project_id,
@@ -198,6 +235,14 @@ class KnowledgeService:
 
     def _build_index(self, entry: dict, source: Path) -> bool:
         """抽取正文写入索引文件；结果写回 entry 的 indexed/chars/index_note。"""
+        self._ensure_id(entry)
+        if extract.too_large(source):
+            entry["indexed"] = False
+            entry["chars"] = 0
+            entry["index_note"] = (
+                f"文件过大（超过 {extract.MAX_FILE_BYTES // 1024 // 1024} MB），未建立正文索引"
+            )
+            return False
         text = extract.extract_text(source)
         if text is None:
             entry["indexed"] = False
@@ -226,14 +271,43 @@ class KnowledgeService:
         entry.pop("index_note", None)
         return True
 
+    def _unique_dest(self, src: Path) -> Path:
+        """选一个不冲突的目标路径（用独占创建避免两个线程撞名）。"""
+        base = paths.knowledge_dir() / src.name
+        for attempt in range(20):
+            candidate = (base if attempt == 0
+                         else base.with_name(f"{base.stem}_{uuid.uuid4().hex[:6]}{base.suffix}"))
+            if len(str(candidate)) > _MAX_PATH_LENGTH:
+                raise RuntimeError(
+                    f"文件名过长，可能导致 Windows 无法保存：{candidate.name}"
+                )
+            return candidate
+        raise RuntimeError("无法为文档分配唯一文件名")
+
     def add_document(self, src: str | Path, project_id: str = "default") -> dict:
         src = Path(src)
         if not src.exists():
             raise FileNotFoundError(src)
-        dest = paths.knowledge_dir() / src.name
-        if dest.exists():
-            dest = paths.knowledge_dir() / f"{src.stem}_{uuid.uuid4().hex[:6]}{src.suffix}"
-        shutil.copy2(src, dest)
+        base = paths.knowledge_dir() / src.name
+        if len(str(base)) > _MAX_PATH_LENGTH:
+            raise RuntimeError(f"文件名过长，可能导致 Windows 无法保存：{src.name}")
+
+        dest = None
+        for attempt in range(20):
+            candidate = (base if attempt == 0
+                         else base.with_name(f"{base.stem}_{uuid.uuid4().hex[:6]}{base.suffix}"))
+            try:
+                # 独占创建 + 流式复制：两个线程同时入库同名文件也不会互相覆盖
+                with open(src, "rb") as fin, open(candidate, "xb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                dest = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise RuntimeError(f"复制文件失败：{exc}") from exc
+        if dest is None:
+            raise RuntimeError("知识库目录里同名文档过多，无法入库")
         return self._register(dest, project_id)
 
     def add_text(self, text: str, project_id: str = "default") -> dict:
@@ -243,46 +317,76 @@ class KnowledgeService:
         return self._register(dest, project_id)
 
     def reindex(self, doc_id: str) -> bool:
-        """重新抽取某份文档的正文。"""
+        """重新抽取某份文档的正文（解析在锁外做，不阻塞其它线程）。"""
         with _manifest_lock:
             manifest = self._load_manifest()
-            for d in manifest:
-                if d.get("id") != doc_id:
-                    continue
-                path = Path(d.get("path", ""))
-                if not path.exists():
-                    d["indexed"] = False
-                    d["chars"] = 0
-                    d["index_note"] = "原始文件已不存在"
-                    self._save_manifest(manifest)
-                    return False
-                ok = self._build_index(d, path)
-                self._cache.drop(doc_id)
+            entry = next((d for d in manifest if d.get("id") == doc_id), None)
+            if entry is None:
+                return False
+            if self._ensure_id(entry):
                 self._save_manifest(manifest)
-                return ok
-        return False
+
+        path = Path(entry.get("path", ""))
+        if not path.exists():
+            with _manifest_lock:
+                manifest = self._load_manifest()
+                for d in manifest:
+                    if d.get("id") == doc_id:
+                        d["indexed"] = False
+                        d["chars"] = 0
+                        d["index_note"] = "原始文件已不存在"
+                self._save_manifest(manifest)
+            return False
+
+        ok = self._build_index(entry, path)
+        self._cache.drop(doc_id)
+        with _manifest_lock:
+            manifest = self._load_manifest()
+            for i, d in enumerate(manifest):
+                if d.get("id") == doc_id:
+                    manifest[i] = entry
+                    break
+            else:
+                manifest.append(entry)
+            self._save_manifest(manifest)
+        return ok
 
     def reindex_all(self, only_missing: bool = True) -> dict:
-        """批量重建正文索引，返回 {total, done, failed}。"""
-        stats = {"total": 0, "done": 0, "failed": 0}
+        """批量重建正文索引，返回 {total, done, failed}。
+
+        解析（可能很慢）全程在锁外做，只在开始/结束时短暂加锁，
+        避免把微信轮询线程阻塞在清单锁上。
+        """
         with _manifest_lock:
-            manifest = self._load_manifest()
-            for d in manifest:
-                if only_missing and d.get("indexed"):
-                    continue
-                path = Path(d.get("path", ""))
-                stats["total"] += 1
-                if not path.exists():
-                    d["indexed"] = False
-                    d["index_note"] = "原始文件已不存在"
-                    stats["failed"] += 1
-                    continue
-                if self._build_index(d, path):
-                    stats["done"] += 1
-                    self._cache.drop(d.get("id") or "")
-                else:
-                    stats["failed"] += 1
-            self._save_manifest(manifest)
+            snapshot = [dict(d) for d in self._load_manifest()]
+
+        stats = {"total": 0, "done": 0, "failed": 0}
+        updates: dict[str, dict] = {}
+        for entry in snapshot:
+            if only_missing and entry.get("indexed"):
+                continue
+            stats["total"] += 1
+            path = Path(entry.get("path", ""))
+            if not path.exists():
+                entry["indexed"] = False
+                entry["chars"] = 0
+                entry["index_note"] = "原始文件已不存在"
+                stats["failed"] += 1
+            elif self._build_index(entry, path):
+                stats["done"] += 1
+                self._cache.drop(entry.get("id") or "")
+            else:
+                stats["failed"] += 1
+            updates[entry["id"]] = entry
+
+        if updates:
+            with _manifest_lock:
+                manifest = self._load_manifest()
+                for i, d in enumerate(manifest):
+                    replacement = updates.get(d.get("id") or "")
+                    if replacement is not None:
+                        manifest[i] = replacement
+                self._save_manifest(manifest)
         log.info("批量重建索引：%s", stats)
         return stats
 
@@ -291,25 +395,36 @@ class KnowledgeService:
             return self._load_manifest()
 
     def remove_document(self, doc_id: str) -> bool:
-        """删除知识库文档（清单 + 原件 + 索引文本）。"""
+        """删除知识库文档。
+
+        先删原件，删得掉才从清单里移除 —— 否则原件会被 Windows 占用而永远留在磁盘上，
+        用户既看不到也删不掉，重建清单时还会「复活」。
+        """
         with _manifest_lock:
             manifest = self._load_manifest()
-            keep = []
-            removed_path = None
-            for d in manifest:
-                if d.get("id") == doc_id:
-                    removed_path = d.get("path")
-                else:
-                    keep.append(d)
-            if removed_path is None:
+            entry = next((d for d in manifest if d.get("id") == doc_id), None)
+            if entry is None:
+                return False
+
+        original = Path(entry.get("path") or "")
+        if original.exists():
+            try:
+                original.unlink()
+            except OSError as exc:
+                log.warning("删除知识库原件失败（%s）：%s", original, exc)
+                return False
+        try:
+            self._index_path(doc_id).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("删除索引文本失败（%s）：%s", doc_id, exc)
+
+        with _manifest_lock:
+            manifest = self._load_manifest()
+            keep = [d for d in manifest if d.get("id") != doc_id]
+            if len(keep) == len(manifest):
                 return False
             self._save_manifest(keep)
         self._cache.drop(doc_id)
-        for target in (Path(removed_path), self._index_path(doc_id)):
-            try:
-                target.unlink(missing_ok=True)
-            except OSError as exc:
-                log.warning("删除知识库文件失败（%s）：%s", target, exc)
         return True
 
     # ---- 检索 ----------------------------------------------------------
@@ -335,7 +450,7 @@ class KnowledgeService:
     def search(self, query: str, limit: int = 5) -> list[dict]:
         """按文件名与正文检索，返回带评分与片段的文档列表。"""
         with _manifest_lock:
-            manifest = self._load_manifest()
+            manifest = [dict(d) for d in self._load_manifest()]
         tokens = tokenize(query)
         if not tokens:
             return manifest[:limit]

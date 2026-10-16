@@ -61,8 +61,14 @@ def output_path(kind: str, stamp: datetime | date | None = None) -> Path:
     return paths.logs_dir() / "monthly" / f"month_{stamp:%Y-%m}.md"
 
 
+def _without_summary_entries(entries: list[dict]) -> list[dict]:
+    """报告不引用自己的生成记录，避免「生成日报」这类条目混进报告正文。"""
+    return [e for e in entries if (e.get("category") or "") != "summary"]
+
+
 def _write(kind: str, title: str, entries: list[dict], projects: list[dict],
            stamp: datetime | date | None = None) -> Path:
+    entries = _without_summary_entries(entries)
     tree = build_tree(entries, projects)
     markdown = render_markdown(tree, title, projects)
     out = output_path(kind, stamp)

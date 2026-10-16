@@ -182,6 +182,9 @@ class DataPage(QWidget):
         self.retention_spin.setToolTip("备份保留时长，1–24 个月")
         rg.addRow("保留时长：", self.retention_spin)
 
+        self.include_knowledge_cb = QCheckBox("备份时包含知识库原件（占空间较大时可以关掉）")
+        rg.addRow("", self.include_knowledge_cb)
+
         backup_row = QHBoxLayout()
         self.dir_edit = QLineEdit()
         self.dir_edit.setPlaceholderText("默认 %APPDATA%/yeccsh/backups")
@@ -234,6 +237,7 @@ class DataPage(QWidget):
         self.refresh_list_btn.clicked.connect(self._refresh_list)
         self.delete_backup_btn.clicked.connect(self._delete_backup)
         self.retention_spin.valueChanged.connect(self._on_retention)
+        self.include_knowledge_cb.toggled.connect(self._on_include_knowledge)
         self.dir_edit.editingFinished.connect(self._on_dir)
         self.storage_edit.editingFinished.connect(self._on_storage)
         self.log_content_cb.toggled.connect(self._on_log_content)
@@ -247,6 +251,7 @@ class DataPage(QWidget):
     def load(self) -> None:
         cfg = self.config.section("backup")
         self.retention_spin.setValue(int(cfg.get("retention_months", 12)))
+        self.include_knowledge_cb.setChecked(bool(cfg.get("include_knowledge", True)))
         self.dir_edit.setText(cfg.get("dir", ""))
         self.storage_edit.setText(self.config.storage_root())
         self.log_content_cb.setChecked(self.config.log_message_content())
@@ -255,6 +260,9 @@ class DataPage(QWidget):
         )
         self._refresh_storage_hint()
         self._refresh_list()
+
+    def _on_include_knowledge(self, checked: bool) -> None:
+        self._update_backup_cfg(include_knowledge=checked)
 
     def _refresh_storage_hint(self) -> None:
         if paths.storage_fallback():
@@ -830,6 +838,7 @@ class SettingsDialog(QDialog):
                  wechat_switch=None):
         super().__init__(parent)
         self.config = config
+        self._knowledge = knowledge
         # 恢复备份等会改动磁盘数据的操作会把它置为 True，主窗口据此重载缓存
         self.data_changed = False
         self.setWindowTitle("设置")
@@ -857,6 +866,13 @@ class SettingsDialog(QDialog):
 
     def _mark_data_changed(self) -> None:
         self.data_changed = True
+        # 恢复出来的知识库清单可能是旧格式，且正文缓存还指向恢复前的内容
+        if self._knowledge is not None:
+            try:
+                self._knowledge.reset_cache()
+                self._knowledge.migrate()
+            except Exception:
+                log.exception("恢复后刷新知识库状态失败")
 
     def _build_page(self, key: str, ctx: dict) -> QWidget:
         if key == "display":
@@ -974,7 +990,11 @@ class ToolsPage(QWidget):
             default = name in _READ_TOOLS
             box.setChecked(bool(cfg.get(name, default)))
         self.workdir_edit.setText(str(cfg.get("workdir") or ""))
-        self.rounds_spin.setValue(int(cfg.get("max_rounds", 5) or 0))
+        try:
+            rounds = int(cfg.get("max_rounds", 5))
+        except (TypeError, ValueError):
+            rounds = 5  # 配置里被写成非数字时不至于让整个设置窗口打不开
+        self.rounds_spin.setValue(max(0, min(20, rounds)))
         self._sync_enabled_state()
 
     def _sync_enabled_state(self) -> None:

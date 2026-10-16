@@ -322,3 +322,187 @@ def test_build_registry_helper(config):
     reg = build_registry(config)
     assert isinstance(reg, ToolRegistry)
     assert reg.workdir().exists()
+
+
+# ---------------- 凭据保护与命令编码（本轮补充） ----------------
+
+def test_env_file_is_refused(registry, workdir):
+    (workdir / ".env").write_text("API_KEY=sk-should-not-leak", encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": ".env"})
+    assert ok is False and "凭据" in output
+    assert "sk-should-not-leak" not in output
+
+
+@pytest.mark.parametrize("name", [
+    "id_rsa", "id_ed25519", "server.pem", "cert.key", "creds.p12",
+    "store.jks", "secrets.json", "secret.yaml", "credentials.json",
+    ".netrc", "_netrc", ".npmrc", "login.data", "key4.db",
+])
+def test_sensitive_names_are_refused(registry, workdir, name):
+    (workdir / name).write_text("secret-material-xyz", encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": name})
+    assert ok is False, f"{name} 不应被读取"
+    assert "secret-material-xyz" not in output
+
+
+def test_app_config_with_api_key_is_refused(registry, config, workdir, data_home):
+    # 应用配置在工作目录内时才轮得到「敏感文件」这道检查
+    config.update_section("tools", workdir=str(paths.app_data_dir()))
+    cfg_path = paths.app_data_dir() / "config.json"
+    cfg_path.write_text('{"providers":[{"api_key":"sk-secret-key"}]}', encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": str(cfg_path)})
+    assert ok is False
+    assert "应用自身的数据目录" in output or "API Key" in output
+    assert "sk-secret-key" not in output
+
+
+def test_config_backup_file_is_refused(registry, config, data_home):
+    config.update_section("tools", workdir=str(paths.app_data_dir()))
+    bad = paths.app_data_dir() / "config.bad-20260101_000000.json"
+    bad.write_text('{"providers":[{"api_key":"sk-old-key"}]}', encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": str(bad)})
+    assert ok is False and "sk-old-key" not in output
+
+
+def test_normal_file_still_readable(registry, workdir):
+    (workdir / "notes.txt").write_text("普通笔记内容", encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": "notes.txt"})
+    assert ok is True and "普通笔记内容" in output
+
+
+def test_write_to_sensitive_path_is_refused(config, workdir):
+    config.update_section("tools", write_file=True)
+    reg = ToolRegistry(config, confirmer=lambda *a: True)
+    ok, output = reg.call("write_file", {"path": ".env", "content": "注入"})
+    assert ok is False
+    assert not (workdir / ".env").exists()
+
+
+def test_run_command_decodes_gbk_output(config, workdir):
+    """中文 Windows 的命令输出通常是 GBK，不能只按 UTF-8 解。"""
+    config.update_section("tools", run_command=True)
+    reg = ToolRegistry(config, confirmer=lambda *a: True)
+    ok, output = reg.call("run_command", {"command": "echo 中文测试输出"})
+    assert ok is True
+    assert "中文测试输出" in output
+
+
+def test_run_command_describe_warns_about_scope():
+    text = ToolRegistry.describe("run_command", {"command": "dir"})
+    assert "任意文件" in text or "不受限制" in text
+
+
+def test_send_wechat_uses_public_service_method(config, services):
+    """工具层不再直接摸 WeChatService 的私有属性。"""
+    config.update_section("tools", send_wechat_message=True)
+    sent = {}
+
+    class FakeWx:
+        def SendMsg(self, text, contact):
+            sent["args"] = (text, contact)
+
+    svc = services["wechat"]
+    svc._module = object()
+    svc._module_checked = True
+    svc._wx = FakeWx()
+    reg = ToolRegistry(config, wechat=svc, confirmer=lambda *a: True)
+    ok, output = reg.call("send_wechat_message", {"contact": "老王", "text": "你好"})
+    assert ok is True
+    assert sent["args"] == ("你好", "老王")
+
+
+def test_wechat_send_message_raises_without_module(config, services):
+    import pytest as _pytest
+
+    svc = services["wechat"]
+    svc._module_checked = True
+    with _pytest.raises(RuntimeError):
+        svc.send_message("老王", "你好")
+
+
+def test_wechat_send_message_validates_input(config, services):
+    import pytest as _pytest
+
+    svc = services["wechat"]
+    with _pytest.raises(RuntimeError):
+        svc.send_message("", "内容")
+    with _pytest.raises(RuntimeError):
+        svc.send_message("老王", "")
+
+
+# ---------------- 命令输出解码（GBK / UTF-8 都可能“解成乱码”） ----------------
+
+def test_decode_command_output_handles_gbk_that_looks_like_utf8():
+    """「中文」的 GBK 字节 D6D0 CEC4 恰好是合法 UTF-8，必须靠中文占比判回来。"""
+    from yeccsh.services.tools import _decode_command_output
+
+    assert _decode_command_output("中文".encode("gbk")) == "中文"
+
+
+def test_decode_command_output_handles_utf8():
+    from yeccsh.services.tools import _decode_command_output
+
+    assert _decode_command_output("中文测试".encode("utf-8")) == "中文测试"
+    assert _decode_command_output("plain ascii".encode("ascii")) == "plain ascii"
+    assert _decode_command_output(b"") == ""
+
+
+def test_decode_command_output_survives_garbage():
+    from yeccsh.services.tools import _decode_command_output
+
+    assert isinstance(_decode_command_output(b"\xff\xfe\x00\x01named"), str)
+
+
+# ---------------- 配置脏数据与文档抽取上限（第三轮补充） ----------------
+
+def test_dirty_skill_entries_do_not_crash(config):
+    """历史脏数据（skills 里混进字符串）不能让设置页/调度器崩掉。"""
+    config.set("skills", ["daily_log", {"id": "knowledge", "enabled": False}])
+    config.save()
+    assert config.skill_enabled("knowledge", True) is False
+    assert config.skill_enabled("压根不存在", True) is True
+
+    config.set_skill_enabled("wechat", True)
+    skills = config.get("skills")
+    assert all(isinstance(s, dict) for s in skills), skills
+    assert config.skill_enabled("wechat", False) is True
+
+
+def test_oversized_file_is_skipped(tmp_path, monkeypatch):
+    from yeccsh.services import extract
+
+    p = tmp_path / "big.txt"
+    p.write_text("内容" * 50, encoding="utf-8")
+    monkeypatch.setattr(extract, "MAX_FILE_BYTES", 10)
+    assert extract.too_large(p) is True
+    assert extract.extract_text(p) is None
+
+
+def test_extract_detects_utf16_with_bom(tmp_path):
+    """带 BOM 的 UTF-16（Windows 记事本另存为的常见形态）要能正确解码。"""
+    from yeccsh.services import extract
+
+    p = tmp_path / "u16.txt"
+    p.write_bytes("中文字符测试".encode("utf-16"))
+    text = extract.extract_text(p)
+    assert text is not None
+    assert "中文字符测试" in text
+
+
+def test_extract_skips_unrecognisable_encoding(tmp_path):
+    """解不出编码时宁可不索引，也不要存一段乱码冒充成功。"""
+    from yeccsh.services import extract
+
+    p = tmp_path / "weird.txt"
+    p.write_bytes(bytes([0x81, 0x20, 0x82, 0x20]) * 64)  # 既非法 UTF-8，也不构成合法 GBK
+    text = extract.extract_text(p)
+    assert text is None
+
+
+def test_extract_handles_gbk_file(tmp_path):
+    from yeccsh.services import extract
+
+    p = tmp_path / "gbk.txt"
+    p.write_bytes("中文GBK内容".encode("gbk"))
+    text = extract.extract_text(p)
+    assert text is not None and "中文GBK内容" in text

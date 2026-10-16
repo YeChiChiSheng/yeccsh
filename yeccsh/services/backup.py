@@ -105,15 +105,21 @@ class BackupService:
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     def _write_archive(self, target: Path) -> None:
+        include_knowledge = bool(self.config.section("backup").get("include_knowledge", True))
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as zf:
             if paths.config_file().exists():
                 zf.writestr("config.json", self._redacted_config())
             data_root = paths.data_dir()
             if data_root.exists():
                 for p in sorted(data_root.rglob("*")):
-                    if p.is_file() and not p.name.endswith(".tmp"):
-                        arcname = str(Path("data") / p.relative_to(data_root))
-                        zf.write(p, arcname)
+                    if not p.is_file() or p.name.endswith(".tmp"):
+                        continue
+                    rel = p.relative_to(data_root)
+                    if not include_knowledge and rel.parts and rel.parts[0] == "knowledge" \
+                            and rel.name != "manifest.json":
+                        # 排除知识库原件（可能很大），但清单必须留下，否则恢复后列表全空
+                        continue
+                    zf.write(p, str(Path("data") / rel))
 
     def list_backups(self) -> list[Path]:
         def mtime(p: Path) -> float:
@@ -133,9 +139,11 @@ class BackupService:
     def restore(self, archive_path: str | Path, restore_config: bool = False) -> Path:
         """从备份恢复数据，返回恢复前生成的安全备份路径。
 
+        先在 staging 目录里完整解压，全部成功后才逐个原子替换到数据目录；
+        中途失败时原数据毫发无损，不会出现「恢复了一半」的半截文件。
+
         restore_config=False（默认）时不覆盖当前配置，避免误伤 API Key 等设置。
-        结束后请调用 MessageStore.reload()，否则界面仍是旧数据、
-        且清空/删除话题会把刚恢复的内容覆盖掉。
+        结束后请调用 MessageStore.reload() 与 KnowledgeService.reset_cache()。
         """
         archive = Path(archive_path)
         if not archive.exists():
@@ -144,43 +152,60 @@ class BackupService:
             raise zipfile.BadZipFile(f"不是有效的备份文件：{archive.name}")
         safety = self.backup_today("pre_restore")
         root = paths.app_data_dir()
+        staging = root / f"restore_staging_{os.getpid()}"
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True, exist_ok=True)
+
         restored = 0
         skipped = 0
         warnings: list[str] = []
-        with zipfile.ZipFile(archive, "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                rel = _safe_relative(info.filename)
-                if rel is None:
-                    log.warning("跳过不安全的备份条目：%s", info.filename)
-                    warnings.append(f"跳过不安全条目：{info.filename}")
-                    skipped += 1
-                    continue
-                try:
-                    if rel.parts[0] == "config.json":
-                        if not restore_config:
-                            continue
-                        payload = zf.read(info).decode("utf-8", "ignore")
-                        payload = self._restore_secrets(payload)
-                        (root / "config.json").write_text(payload, encoding="utf-8")
-                        restored += 1
+        config_payload: str | None = None
+        try:
+            with zipfile.ZipFile(archive, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
                         continue
-
-                    target = root / rel
-                    if not target.resolve().is_relative_to(root.resolve()):
-                        log.warning("跳过越界的备份条目：%s", info.filename)
-                        warnings.append(f"跳过越界条目：{info.filename}")
+                    rel = _safe_relative(info.filename)
+                    if rel is None:
+                        log.warning("跳过不安全的备份条目：%s", info.filename)
+                        warnings.append(f"跳过不安全条目：{info.filename}")
                         skipped += 1
                         continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info) as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    restored += 1
-                except (OSError, ValueError, zipfile.BadZipFile) as exc:
-                    log.warning("恢复条目失败（%s）：%s", info.filename, exc)
-                    warnings.append(f"{info.filename}：{exc}")
-                    skipped += 1
+                    try:
+                        if rel.parts[0] == "config.json":
+                            if restore_config:
+                                payload = zf.read(info).decode("utf-8", "ignore")
+                                config_payload = self._restore_secrets(payload)
+                            continue
+                        target = staging / rel
+                        if not target.resolve().is_relative_to(staging.resolve()):
+                            log.warning("跳过越界的备份条目：%s", info.filename)
+                            warnings.append(f"跳过越界条目：{info.filename}")
+                            skipped += 1
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info) as src, open(target, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        restored += 1
+                    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                        log.warning("解压条目失败（%s）：%s", info.filename, exc)
+                        raise RuntimeError(
+                            f"解压备份失败（{info.filename}）：{exc}；已放弃恢复，原数据未改动"
+                        ) from exc
+
+            # 全部解压成功后才动原数据
+            for staged in staging.rglob("*"):
+                if not staged.is_file():
+                    continue
+                rel = staged.relative_to(staging)
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, target)
+            if config_payload is not None:
+                (root / "config.json").write_text(config_payload, encoding="utf-8")
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
         self.last_report = {"restored": restored, "skipped": skipped,
                             "warnings": warnings[:10], "archive": archive.name}
         activity.log_activity("system", "restore",

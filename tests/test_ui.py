@@ -229,18 +229,15 @@ def test_send_chat_failure_resets_button(window, monkeypatch):
     assert "发送失败" in window.hint_label.text()
 
 
-def test_knowledge_skill_controls_context(window, config, services, monkeypatch, tmp_path):
+def test_send_chat_defers_heavy_work_to_worker(window, config, services, monkeypatch):
+    """回归：发消息不该在界面线程里检索知识库、读历史（文档多了会卡界面）。"""
     captured: dict = {}
 
     def fake_run(provider, text, context, history, registry=None):
+        captured["text"] = text
         captured["context"] = context
-
-    def send(text: str):
-        window.chat_input.setText(text)
-        window._send_chat()
-        # fake_run 不会走完生成回调，这里手动复位，模拟一轮对话结束
-        window._chat_busy = False
-        window.send_btn.setEnabled(True)
+        captured["history"] = history
+        captured["registry"] = registry
 
     monkeypatch.setattr(window, "_run_chat", fake_run)
     window.config.set("providers", [{"id": "x", "name": "假", "type": "openai",
@@ -248,16 +245,15 @@ def test_knowledge_skill_controls_context(window, config, services, monkeypatch,
                                      "model": "m", "api_key": "k"}])
     window.config.save()
 
-    config.set_skill_enabled("knowledge", False)
-    send("会议纪要里说了什么")
-    assert captured["context"] == ""
-
-    config.set_skill_enabled("knowledge", True)
-    doc = tmp_path / "会议.txt"
-    doc.write_text("会议纪要：预算与排期。", encoding="utf-8")
-    services["knowledge"].add_document(doc, "default")
-    send("会议纪要里说了什么")
-    assert "会议.txt" in captured["context"]
+    window.chat_input.setText("会议纪要里说了什么")
+    window._send_chat()
+    assert captured["text"] == "会议纪要里说了什么"
+    assert captured["context"] is None, "知识库检索应交给工作线程"
+    assert captured["history"] is None, "历史组装应交给工作线程"
+    assert captured["registry"] is not None
+    # 用户消息必须已经落盘：工作线程要靠它组装历史
+    assert any(m.get("content") == "会议纪要里说了什么"
+               for m in services["messages"].load(window._current_session_id))
 
 
 def test_history_is_limited(window, config, services):
@@ -418,12 +414,25 @@ def test_tool_output_is_truncated(window, services):
     assert len(record["content"]) < 300
 
 
-def test_tool_note_phase_is_ignored(window, services):
+def test_tool_note_is_persisted_without_double_render(window, services):
+    """模型调用工具前说的话要落盘；流式已经显示过时不再重复插入。"""
     window._new_topic(None)
     sid = window._current_session_id
     window._stream_session = sid
+    window._current_session_id = sid
+    window._stream_rendered = True  # 模拟流式已经把它显示出来了
+
     window._on_tool_event({"phase": "note", "text": "我先查一下"})
-    assert services["messages"].load(sid) == []
+    records = services["messages"].load(sid)
+    assert [r["direction"] for r in records] == ["assistant"]
+    assert records[0]["content"] == "我先查一下"
+    assert "我先查一下" not in window.chat_display.toPlainText(), "已显示过就不该再插一遍"
+
+    # 界面上还没出现过时（例如非流式）应渲染出来
+    window._stream_rendered = False
+    window._on_tool_event({"phase": "note", "text": "第二句"})
+    assert "第二句" in window.chat_display.toPlainText()
+    assert len(services["messages"].load(sid)) == 2
 
 
 def test_describe_tool_args(window):
@@ -616,3 +625,317 @@ def test_late_detection_result_still_applied(window):
     window._on_wechat_detected(False)
     assert window._wechat_detecting is False
     assert "未检测到 wxauto" in window.hint_label.text()
+
+
+def test_max_rounds_zero_means_no_tools_at_all(window, config, services, qtbot):
+    """轮数上限 0 表示不允许调用工具：连工具清单都不该发给模型。"""
+    from yeccsh.services.models import ChatResult
+    from yeccsh.services.tools import ToolRegistry
+
+    config.update_section("tools", enabled=True, max_rounds=0)
+
+    class P:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.tools = "未设置"
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.tools = tools
+            return ChatResult(content="直接用已有知识回答。")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = P()
+    window._run_chat(provider, "问题", "", [],
+                     ToolRegistry(config, confirmer=lambda *a: True))
+    qtbot.wait(200)
+    assert provider.tools is None, "轮数上限为 0 时不应把工具清单发给模型"
+
+
+def test_max_rounds_limits_loop(window, config, services, qtbot):
+    """模型一直要调工具时，循环必须在轮数上限内停下并给出说明。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+    from yeccsh.services.tools import ToolRegistry
+
+    config.update_section("tools", enabled=True, max_rounds=2, workdir=str(config.storage_root()))
+
+    class AlwaysTools:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.calls = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.calls += 1
+            return ChatResult(content="", provider="openai", tool_calls=[
+                ToolCall(id=f"c{self.calls}", name="list_projects", arguments={})])
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = AlwaysTools()
+    window._run_chat(provider, "一直调工具", "", [],
+                     ToolRegistry(config, confirmer=lambda *a: True))
+    qtbot.wait(300)
+    assert provider.calls == 3, f"上限 2 时应最多请求 3 次，实际 {provider.calls}"
+    assert "上限" in window.chat_display.toPlainText()
+    assert window.send_btn.isEnabled()
+
+
+def test_data_page_toggles_persist(window, config, services, scheduler, qapp):
+    from yeccsh.ui.settings_dialog import SettingsDialog
+
+    dlg = SettingsDialog(config, services["backup"], qapp, window, page="data",
+                         wechat=services["wechat"], knowledge=services["knowledge"],
+                         scheduler=scheduler, messages=services["messages"],
+                         current_project="默认项目")
+    page = dlg.stack.widget(1)
+    assert page.include_knowledge_cb.isChecked() is True
+
+    page.include_knowledge_cb.setChecked(False)
+    assert config.section("backup").get("include_knowledge") is False
+
+    page.log_content_cb.setChecked(False)
+    assert config.log_message_content() is False
+    page.log_content_cb.setChecked(True)
+    assert config.log_message_content() is True
+
+
+def test_storage_field_does_not_write_when_unchanged(window, config, services,
+                                                     scheduler, qapp, monkeypatch):
+    """回归：只是点进输入框再点走，不应弹框也不该改配置。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from yeccsh.ui.settings_dialog import SettingsDialog
+
+    dlg = SettingsDialog(config, services["backup"], qapp, window, page="data",
+                         wechat=services["wechat"], knowledge=services["knowledge"],
+                         scheduler=scheduler, messages=services["messages"],
+                         current_project="默认项目")
+    page = dlg.stack.widget(1)
+
+    called = {"n": 0}
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda *a, **k: called.__setitem__("n", called["n"] + 1))
+    before = config.section("storage")
+    page._on_storage()  # 内容没变
+    assert called["n"] == 0
+    assert config.section("storage") == before
+
+
+def test_tools_notice_is_shown_once(config, services, scheduler, qtbot):
+    """升级后用户应知情：第一次启用工具时明确说明权限范围与工作目录。"""
+    config.update_section("tools", enabled=True, notice_shown=False)
+    win = MainWindow(config, services, scheduler)
+    qtbot.addWidget(win)
+    assert "Agent 工具已启用" in win.hint_label.text()
+    assert config.section("tools").get("notice_shown") is True
+
+    second = MainWindow(config, services, scheduler)
+    qtbot.addWidget(second)
+    assert "Agent 工具已启用" not in second.hint_label.text()
+
+
+def test_tools_notice_skipped_when_disabled(config, services, scheduler, qtbot):
+    config.update_section("tools", enabled=False, notice_shown=False)
+    win = MainWindow(config, services, scheduler)
+    qtbot.addWidget(win)
+    assert "Agent 工具已启用" not in win.hint_label.text()
+    assert config.section("tools").get("notice_shown") is False
+
+
+def test_tools_notice_mentions_write_tools_when_enabled(config, services, scheduler, qtbot):
+    config.update_section("tools", enabled=True, notice_shown=False, run_command=True)
+    win = MainWindow(config, services, scheduler)
+    qtbot.addWidget(win)
+    assert "run_command" in win.hint_label.text()
+    assert "逐次确认" in win.hint_label.text()
+
+
+def test_run_chat_looks_up_knowledge_in_worker(window, config, services, qtbot, tmp_path):
+    """工作线程自己检索知识库（context=None 时），界面线程不参与。"""
+    from yeccsh.services.models import ChatResult
+
+    config.set_skill_enabled("knowledge", True)
+    doc = tmp_path / "会议.txt"
+    doc.write_text("会议纪要：预算与排期。", encoding="utf-8")
+    services["knowledge"].add_document(doc, "default")
+
+    class P:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.seen = None
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.seen = messages
+            return ChatResult(content="好的")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = P()
+    window._run_chat(provider, "会议纪要", None, None, None)
+    qtbot.wait(300)
+
+    assert provider.seen is not None
+    joined = " ".join(str(m.get("content", "")) for m in provider.seen)
+    assert "会议.txt" in joined, "工作线程应自行检索知识库"
+    assert window.send_btn.isEnabled()
+
+
+def test_run_chat_skips_knowledge_when_skill_disabled(window, config, services,
+                                                      qtbot, tmp_path):
+    from yeccsh.services.models import ChatResult
+
+    doc = tmp_path / "机密.txt"
+    doc.write_text("不该出现的内容", encoding="utf-8")
+    services["knowledge"].add_document(doc, "default")
+    config.set_skill_enabled("knowledge", False)
+
+    class P:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.seen = []
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.seen = messages
+            return ChatResult(content="好的")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = P()
+    window._run_chat(provider, "机密", None, None, None)
+    qtbot.wait(300)
+
+    joined = " ".join(str(m.get("content", "")) for m in provider.seen)
+    assert "不该出现的内容" not in joined
+    assert not any(m.get("role") == "system" for m in provider.seen)
+
+
+def test_run_chat_uses_history_from_disk(window, config, services, qtbot):
+    """history=None 时，工作线程应从话题记录里读回历史轮次。"""
+    from yeccsh.services.models import ChatResult
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    services["messages"].append(sid, {"direction": "me", "content": "上一轮问题"})
+    services["messages"].append(sid, {"direction": "assistant", "content": "上一轮回答"})
+    # _send_chat 会先把当前提问落盘，这里模拟同一条路径
+    services["messages"].append(sid, {"direction": "me", "content": "新问题"})
+
+    class P:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.seen = []
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.seen = messages
+            return ChatResult(content="好的")
+
+    window._stream_session = sid
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = P()
+    window._run_chat(provider, "新问题", None, None, None)
+    qtbot.wait(300)
+
+    contents = [m.get("content") for m in provider.seen]
+    assert "上一轮问题" in contents and "上一轮回答" in contents
+    # 当前提问由参数传入，历史里那条同内容的落盘记录必须被排除，否则会重复两次
+    assert contents.count("新问题") == 1, f"当前提问重复：{contents}"
+
+
+def test_last_tool_round_does_not_execute_tools(window, config, services,
+                                                qtbot, monkeypatch):
+    """配额用尽的那一轮不能再执行工具，否则用户会白确认一堆操作。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+    from yeccsh.services.tools import ToolRegistry
+
+    config.update_section("tools", enabled=True, max_rounds=1)
+    registry = ToolRegistry(config, confirmer=lambda *a: True)
+    executed: list[str] = []
+    original = registry.call
+
+    def tracking(name, args):
+        executed.append(name)
+        return original(name, args)
+
+    monkeypatch.setattr(registry, "call", tracking)
+
+    class AlwaysTools:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.calls = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.calls += 1
+            return ChatResult(content=f"第{self.calls}轮想调工具", provider="openai",
+                              tool_calls=[ToolCall(id=f"c{self.calls}",
+                                                   name="list_projects", arguments={})])
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    provider = AlwaysTools()
+    window._run_chat(provider, "问题", "", [], registry)
+    qtbot.wait(300)
+
+    assert provider.calls == 2, f"上限 1 时应只请求 2 次，实际 {provider.calls}"
+    assert executed == ["list_projects"], f"只应真正执行一次工具，实际 {executed}"
+    text = window.chat_display.toPlainText()
+    assert "上限" in text, "应把「轮数已达上限」讲清楚"
+    assert "第2轮想调工具" in text, "最后一轮模型的文字也要交给用户"
+
+
+def test_duplicate_tool_calls_reuse_result(window, config, services, qtbot, monkeypatch):
+    """同一轮里相同参数的工具调用只执行一次。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+    from yeccsh.services.tools import ToolRegistry
+
+    config.update_section("tools", enabled=True, max_rounds=3)
+    registry = ToolRegistry(config, confirmer=lambda *a: True)
+    calls: list[str] = []
+    original = registry.call
+
+    def counting(name, args):
+        calls.append(name)
+        return original(name, args)
+
+    monkeypatch.setattr(registry, "call", counting)
+
+    class SameTwice:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.round = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.round += 1
+            if self.round == 1:
+                return ChatResult(provider="openai", tool_calls=[
+                    ToolCall(id="a", name="list_projects", arguments={}),
+                    ToolCall(id="b", name="list_projects", arguments={}),
+                ])
+            return ChatResult(content="查完了")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    window._run_chat(provider := SameTwice(), "问题", "", [], registry)
+    qtbot.wait(300)
+
+    assert calls == ["list_projects"], f"相同调用只该执行一次，实际 {calls}"
+    assert "查完了" in window.chat_display.toPlainText()
