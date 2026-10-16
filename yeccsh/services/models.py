@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -85,26 +86,44 @@ def _friendly_error(exc: Exception) -> str:
 
 
 def _http_json(method: str, url: str, payload: dict | None = None,
-               api_key: str | None = None, timeout: int = 15) -> Any:
+               api_key: str | None = None, timeout: int = 15,
+               retries: int = 1) -> Any:
+    """发一个 JSON 请求。
+
+    连接层的抖动（本地服务刚起来、网络瞬断）会重试一次；HTTP 状态码错误不重试，
+    因为那已经是服务端的明确回答。
+    """
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     data = None
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", "ignore")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+
+    body = ""
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            detail = exc.read().decode("utf-8", "ignore")[:300]
-        except Exception:
-            pass
-        raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
-    except Exception as exc:
-        raise ProviderError(_friendly_error(exc)) from exc
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", "ignore")
+            last_error = None
+            break
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "ignore")[:300]
+            except Exception:
+                pass
+            raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
+        except Exception as exc:
+            last_error = exc
+            if attempt < retries:
+                log.debug("%s 请求失败（第 %d 次尝试），稍后重试：%s", url, attempt + 1, exc)
+                time.sleep(0.4 * (attempt + 1))
+
+    if last_error is not None:
+        raise ProviderError(_friendly_error(last_error)) from last_error
 
     try:
         return json.loads(body)
