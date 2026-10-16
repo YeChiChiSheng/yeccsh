@@ -39,6 +39,7 @@ from ..services import fonts as font_service
 from ..services import models as model_service
 from ..services.backup import BackupService, describe_error
 from ..services.models import ProviderError
+from .analysis_page import LocalAnalysisPage
 from . import theme
 
 log = logging.getLogger(__name__)
@@ -954,6 +955,7 @@ class SettingsDialog(QDialog):
         ("display", "显示设置"),
         ("data", "数据设置"),
         ("models", "模型设置"),
+        ("analysis", "本地分析"),
         ("tools", "Agent 工具"),
         ("skills", "技能"),
         ("status", "工作台"),
@@ -1009,6 +1011,8 @@ class SettingsDialog(QDialog):
                             self._mark_data_changed)
         if key == "models":
             return ModelsPage(self.config)
+        if key == "analysis":
+            return LocalAnalysisPage(self.config, ctx["messages"])
         if key == "tools":
             return ToolsPage(self.config)
         if key == "skills":

@@ -71,6 +71,13 @@ DEFAULTS: dict[str, Any] = {
         # 偏差超过多少秒才提醒并触发校正
         "notice_threshold": 60,
     },
+    "analysis": {
+        "enabled": True,           # 启用本地消息分析（只用本机/局域网模型）
+        "provider_id": "",         # 用哪个模型做分析，空 = 自动选第一个本地模型
+        "daily_summary": False,    # 每天生成工作日志时附带一份本地模型摘要
+        "max_messages": 200,       # 单次分析最多喂多少条消息
+        "max_chars": 12000,        # 提示词字符上限
+    },
     "providers": [],           # 大模型接入配置
     "skills": [
         {"id": "daily_log", "name": "每日工作日志", "enabled": True},

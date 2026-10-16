@@ -315,11 +315,12 @@ def test_settings_dialog_pages_and_skill_toggle(window, config, services, schedu
                          wechat=services["wechat"], knowledge=services["knowledge"],
                          scheduler=scheduler, messages=services["messages"],
                          current_project="默认项目")
-    assert dlg.stack.count() == 6
-    assert dlg.nav.currentRow() == 4
+    keys = [k for k, _ in SettingsDialog.PAGES]
+    assert dlg.stack.count() == len(keys)
+    assert dlg.nav.currentRow() == keys.index("skills")
     assert dlg.data_changed is False
 
-    skills_page = dlg.stack.widget(4)
+    skills_page = dlg.stack.widget(keys.index("skills"))
     for i in range(skills_page.skill_list.count()):
         item = skills_page.skill_list.item(i)
         if item.data(Qt.UserRole) == "auto_backup":
@@ -345,7 +346,7 @@ def test_status_page_reports_state(window, config, services, scheduler, qapp):
                          wechat=services["wechat"], knowledge=services["knowledge"],
                          scheduler=scheduler, messages=services["messages"],
                          current_project="默认项目")
-    status = dlg.stack.widget(5)
+    status = dlg.stack.widget([k for k, _ in SettingsDialog.PAGES].index("status"))
     status.refresh()
     assert str(services["messages"].total_count()) in status.labels["messages"].text()
     assert "份" in status.labels["knowledge"].text()
@@ -562,7 +563,7 @@ def test_tools_page_settings_persist(window, config, services, scheduler, qapp):
                          wechat=services["wechat"], knowledge=services["knowledge"],
                          scheduler=scheduler, messages=services["messages"],
                          current_project="默认项目")
-    page = dlg.stack.widget(3)
+    page = dlg.stack.widget([k for k, _ in SettingsDialog.PAGES].index("tools"))
     assert page.enabled_cb.isChecked() is True
     assert page.read_boxes["read_file"].isChecked() is True
     assert page.write_boxes["run_command"].isChecked() is False

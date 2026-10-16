@@ -183,6 +183,31 @@ class TaskScheduler:
             summarize.daily_log(self.config.get("projects", []))
         except Exception:
             log.exception("每日日志生成失败")
+        self._local_analysis()
+
+    def _local_analysis(self) -> None:
+        """日报之后用本地模型做一份消息摘要。
+
+        只在「本地分析」开启且确实配了本地模型时执行；失败只记日志，不影响日报。
+        """
+        from .analyzer import LocalModelError, MessageAnalyzer
+        from .messages import MessageStore
+
+        section = self.config.section("analysis")
+        if not section.get("enabled", True) or not section.get("daily_summary", False):
+            return
+        analyzer = MessageAnalyzer(self.config, messages=MessageStore())
+        ok, note = analyzer.available()
+        if not ok:
+            log.info("跳过本地消息分析：%s", note)
+            return
+        try:
+            result = analyzer.analyze_today()
+            analyzer.save(result)
+        except LocalModelError as exc:
+            log.warning("本地消息分析未完成：%s", exc)
+        except Exception:
+            log.exception("本地消息分析异常")
 
     def _auto_backup(self) -> None:
         try:

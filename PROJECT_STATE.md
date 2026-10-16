@@ -9,24 +9,27 @@
 
 ## 架构
 - 入口：`app.py`（单实例 → 读配置 → 定位存储根 → 初始化日志 → 主题 → 服务与窗口）
-- UI：`yeccsh/ui/`（`main_window.py`、`settings_dialog.py`（含 ToolsPage）、`theme.py`）
+- UI：`yeccsh/ui/`（`main_window.py`、`settings_dialog.py`、`analysis_page.py`、`theme.py`）
 - 服务：`yeccsh/services/`
   - `messages.py` 话题消息落盘（按会话惰性缓存）
   - `knowledge.py` 知识库清单 + 索引 + 检索（中文 2-gram）
   - `extract.py` PDF/Word/Excel/PPT/文本正文抽取
+  - `analyzer.py` 本地消息分析（只用本机/局域网模型，硬性拒绝云端）
   - `tools.py` Agent 工具执行层（路径沙箱、开关、跨线程确认）
+  - `clock.py` 时间校准（时间基准 / 启动核对 / 系统时钟校正）
   - `models.py` Ollama / OpenAI 兼容 API（流式 + tool_calls 解析）
   - `backup.py` 备份/恢复/清理/导出、`scheduler.py` 定时任务与补做
   - `summarize.py` 日报周报月报、`activity.py` 活动日志与按月归档
   - `wechat.py` 微信监听与文件入库、`fonts.py` 系统字体枚举
 - 基础设施：`yeccsh/paths.py`、`config.py`、`logging_setup.py`
-- 测试：`tests/`（206 个用例，`pytest.ini` 配置 `pythonpath=.`）
+- 测试：`tests/`（338 个用例，`pytest.ini` 配置 `pythonpath=.`）
 
 ## 数据位置
 - 配置 / 知识库 / 消息 / 备份：`%APPDATA%\yeccsh`
   - 消息：`data\messages.jsonl`（字段白名单，按会话分组）
   - 活动日志：`data\activity.jsonl`（超 8 MB 按月归档到 `data\archive`，归档去重幂等）
   - 知识库原件：`data\knowledge`；抽取正文：`data\knowledge_text\<doc_id>.txt`
+  - 本地分析结果：`data\analysis\*.md`
 - 日志 / 图片：默认 `D:\yeccsh`，可在 设置 → 数据设置 修改；不可写自动回退 `%APPDATA%\yeccsh\storage`
 - 日志文件：`<存储根>\logs\yeccsh.log`（RotatingFileHandler 5 MB × 5）
 
@@ -63,7 +66,7 @@
 
 ## 验证方式
 1. `python -m compileall -q yeccsh app.py tests`
-2. `python -m pytest`（289 项，全部隔离在临时目录与 offscreen Qt 平台）
+2. `python -m pytest`（338 项，全部隔离在临时目录与 offscreen Qt 平台）
 3. 启动后看 `<存储根>\logs\yeccsh.log`：应看到「yeccsh 启动完成」与「时间已核对」且无 ERROR
 4. 交互自检：新建话题 → 发消息 → 重启 → 消息仍在；导入 PDF/DOCX → 内容检索命中；
    开启 `read_file` 后让模型「读一下工作目录里的 xxx」

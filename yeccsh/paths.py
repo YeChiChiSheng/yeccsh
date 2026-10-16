@@ -68,6 +68,11 @@ def activity_archive_dir() -> Path:
     return _ensure(data_dir() / "archive")
 
 
+def analysis_dir() -> Path:
+    """本地模型分析结果的存放目录。"""
+    return _ensure(data_dir() / "analysis")
+
+
 def _writable(path: Path) -> bool:
     """探测目录是否可创建且可写（不留下残留文件）。"""
     try:
