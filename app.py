@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtCore import QSharedMemory, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
@@ -59,9 +59,11 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    shared = QSharedMemory("yeccsh_single_instance")
-    if not shared.create(1):
-        QMessageBox.information(None, "yeccsh", "应用已在运行，请查看系统托盘。")
+    # 单实例：已有实例在跑就请它把窗口显示出来，然后本次退出
+    from yeccsh.services.instance import acquire as acquire_instance
+
+    instance_server = acquire_instance()
+    if instance_server is None:
         return 0
 
     # 先读配置，再按配置决定日志/图片的存储根目录，最后初始化日志
@@ -97,6 +99,9 @@ def main() -> int:
 
     win = MainWindow(config, services, scheduler)
     win.setWindowIcon(_make_icon())
+    # 第二次双击启动时，由已有实例收到通知并把窗口显示出来
+    if instance_server is not None:
+        instance_server.newConnection.connect(win.show_and_raise)
 
     tray = QSystemTrayIcon(_make_icon())
     tray.setToolTip("yeccsh")
@@ -140,6 +145,8 @@ def main() -> int:
     win.show()
 
     app.aboutToQuit.connect(scheduler.shutdown)
+    if instance_server is not None:
+        app.aboutToQuit.connect(instance_server.close)
     return app.exec()
 
 
