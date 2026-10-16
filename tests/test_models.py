@@ -37,7 +37,8 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_api():
     FakeAPI.responses = {}
-    server = http.server.HTTPServer(("127.0.0.1", 0), FakeAPI)
+    # 用多线程服务器：单线程的 HTTPServer 在连续请求时会偶发连接被中止
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

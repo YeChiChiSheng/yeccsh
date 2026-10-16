@@ -939,3 +939,87 @@ def test_duplicate_tool_calls_reuse_result(window, config, services, qtbot, monk
 
     assert calls == ["list_projects"], f"相同调用只该执行一次，实际 {calls}"
     assert "查完了" in window.chat_display.toPlainText()
+
+
+# ---------------- 时间校准（UI 与提示） ----------------
+
+def test_data_page_clock_settings_persist(window, config, services, scheduler, qapp):
+    from yeccsh.services.clock import clock
+    from yeccsh.ui.settings_dialog import SettingsDialog
+
+    dlg = SettingsDialog(config, services["backup"], qapp, window, page="data",
+                         wechat=services["wechat"], knowledge=services["knowledge"],
+                         scheduler=scheduler, messages=services["messages"],
+                         current_project="默认项目")
+    page = dlg.stack.widget(1)
+    try:
+        assert page.clock_sync_cb.isChecked() is True, "默认应在启动时校准"
+        assert page.clock_fix_cb.isChecked() is False, "默认不该改动系统时钟"
+
+        page.clock_sync_cb.setChecked(False)
+        assert config.section("clock").get("sync_on_start") is False
+        page.clock_fix_cb.setChecked(True)
+        assert config.section("clock").get("fix_system_time") is True
+        page.clock_threshold_spin.setValue(120)
+        assert config.section("clock").get("notice_threshold") == 120
+
+        clock.set_offset(300)
+        page._refresh_clock_status()
+        assert "快" in page.clock_status_label.text()
+    finally:
+        clock.reset()
+
+
+def test_clock_notice_after_calibration(window, config, monkeypatch):
+    """偏差大时给出提示；开了「同步系统时钟」才会真的去动系统时钟。"""
+    from yeccsh.services.clock import Clock
+
+    fake = Clock()
+    fake.set_offset(900)
+    called = {"n": 0}
+
+    def fake_resync(timeout=30):
+        called["n"] += 1
+        return True, "命令成功完成。"
+
+    monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
+    monkeypatch.setattr("yeccsh.ui.main_window.resync_system_time", fake_resync)
+    config.update_section("clock", fix_system_time=False)
+    window._clock_checked = False
+    window.set_hint("")
+
+    window._check_clock_status()
+    assert "时间校准" in window.hint_label.text()
+    assert "15.0 分钟" in window.hint_label.text()
+    assert called["n"] == 0, "没开启开关就不该碰系统时钟"
+
+    config.update_section("clock", fix_system_time=True)
+    window._clock_checked = False
+    window._check_clock_status()
+    assert called["n"] == 1
+    assert "已尝试同步系统时钟：成功" in window.hint_label.text()
+
+
+def test_clock_notice_skipped_for_small_offset(window, monkeypatch):
+    from yeccsh.services.clock import Clock
+
+    fake = Clock()
+    fake.set_offset(5)
+    monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
+    window._clock_checked = False
+    window.set_hint("别的提示")
+    window._check_clock_status()
+    assert window.hint_label.text() == "别的提示", "偏差很小时不该打扰用户"
+
+
+def test_clock_notice_waits_for_calibration(window, monkeypatch):
+    """还在校准（未出结果）时不能急着提示，也不能把标志位用掉。"""
+    from yeccsh.services.clock import Clock
+
+    fake = Clock()  # 未校准、也没有错误
+    monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
+    window._clock_checked = False
+    window.set_hint("别的提示")
+    window._check_clock_status()
+    assert getattr(window, "_clock_checked", False) is False
+    assert window.hint_label.text() == "别的提示"

@@ -34,6 +34,7 @@ from .. import paths
 from ..config import Config
 from ..services import activity, models as model_service, summarize
 from ..services.backup import BackupService
+from ..services.clock import clock, resync_system_time
 from ..services.knowledge import KnowledgeService
 from ..services.messages import MessageStore
 from ..services.scheduler import TaskScheduler
@@ -398,7 +399,7 @@ class MainWindow(QWidget):
         pid = pid or self._current_project_id
         if not pid:
             return
-        title = datetime.now().strftime("%m-%d %H:%M")
+        title = clock.now().strftime("%m-%d %H:%M")
         session = self.config.add_session(pid, title)
         activity.log_activity(pid, "topic", f"新建话题：{title}",
                               {"session_id": session.get("id")})
@@ -676,7 +677,7 @@ class MainWindow(QWidget):
         tree = summarize.build_tree(entries, self.config.get_projects())
         md = summarize.render_markdown(tree, f"项目日志 · {self._project_name(pid)}",
                                        self.config.get_projects())
-        out = paths.logs_dir() / "projects" / f"{pid}_{datetime.now():%Y-%m-%d_%H%M%S}.md"
+        out = paths.logs_dir() / "projects" / f"{pid}_{clock.now():%Y-%m-%d_%H%M%S}.md"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(md, encoding="utf-8")
         activity.log_activity(pid, "summary", f"生成项目日志：{out.name}")
@@ -1235,7 +1236,34 @@ class MainWindow(QWidget):
         self._update_wechat_status()
         return True
 
+    def _check_clock_status(self) -> None:
+        """时间校准完成后提示一次偏差（按开关决定是否尝试同步系统时钟）。"""
+        if getattr(self, "_clock_checked", False):
+            return
+        status = clock.status()
+        if not status["synced"] and not status["error"]:
+            return  # 还在后台校准
+        self._clock_checked = True
+        if abs(status["offset"]) < self._clock_threshold():
+            return
+        text = f"时间校准：{status['offset_text']}"
+        if self.config.section("clock").get("fix_system_time", False):
+            ok, message = resync_system_time()
+            text += f"；已尝试同步系统时钟：{'成功' if ok else '失败'}（{message}）"
+            log.info("系统时间同步结果：%s / %s", ok, message)
+        else:
+            text += "；可在 设置 → 数据设置 中处理（改系统时钟需要管理员权限）"
+        self.set_hint(text)
+        log.warning("%s", text)
+
+    def _clock_threshold(self) -> float:
+        try:
+            return float(self.config.section("clock").get("notice_threshold", 60))
+        except (TypeError, ValueError):
+            return 60.0
+
     def _update_wechat_status(self) -> None:
+        self._check_clock_status()
         if self._wechat_detecting:
             self.wechat_status_label.setText("微信监听：检测中…")
             self.wechat_toggle_btn.setEnabled(False)
@@ -1301,7 +1329,7 @@ class MainWindow(QWidget):
 
     # ---------- 时钟 ------------------------------------------------------
     def _update_clock(self) -> None:
-        self.clock.setText(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        self.clock.setText(clock.now().strftime("%Y-%m-%d %H:%M:%S"))
 
     # ---------- 设置 ------------------------------------------------------
     def open_settings(self, page: str = "display") -> None:

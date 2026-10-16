@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .. import paths
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ _archive_lock = threading.RLock()
 
 def log_activity(project_id: str, category: str, content: str, extra: dict | None = None) -> dict:
     entry = {
-        "ts": datetime.now().isoformat(timespec="seconds"),
+        "ts": clock.now().isoformat(timespec="seconds"),
         "project": project_id or "system",
         "category": category or "other",
         "content": content or "",

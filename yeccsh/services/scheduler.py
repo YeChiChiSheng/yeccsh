@@ -14,6 +14,7 @@ from apscheduler.triggers.date import DateTrigger
 
 from . import activity, summarize
 from .backup import BackupService
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +89,8 @@ class TaskScheduler:
     def _schedule_catch_up(self) -> None:
         if self._scheduler.get_job("catch_up") is not None:
             return
+        # 注意：这里用本机时间，因为 APScheduler 的触发时刻按系统时钟走；
+        # 校准后的时间用来判断「今天是哪一天」，不用来定时。
         self._scheduler.add_job(
             self._catch_up,
             DateTrigger(run_date=datetime.now() + timedelta(seconds=10)),
@@ -96,7 +99,7 @@ class TaskScheduler:
 
     def _catch_up(self) -> None:
         """补做因关机/休眠错过的任务。"""
-        now = datetime.now()
+        now = clock.now()
         projects = self.config.get("projects", [])
         try:
             if self.config.skill_enabled("daily_log", True):
@@ -171,7 +174,7 @@ class TaskScheduler:
         except Exception as exc:
             log.warning("检查今日备份失败：%s", exc)
             return False
-        stamp = datetime.now().strftime("%Y%m%d")
+        stamp = clock.now().strftime("%Y%m%d")
         return any(stamp in p.name for p in backups)
 
     # ---- 任务体 ----------------------------------------------------------

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import paths
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ class MessageStore:
             value = msg.get(key)
             if value not in (None, ""):
                 record[key] = value if isinstance(value, str) else str(value)
-        record.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
+        record.setdefault("ts", clock.now().isoformat(timespec="seconds"))
         return record
 
     def _iter_lines(self):

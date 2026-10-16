@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .. import paths
 from . import activity
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -518,7 +519,7 @@ class ToolRegistry:
         except (TypeError, ValueError):
             limit = 50
         limit = max(1, min(limit, 200))
-        since = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        since = (clock.now() - timedelta(days=days)).isoformat(timespec="seconds")
         entries = activity.read_activities(since=since, limit=limit)
         if not entries:
             return f"最近 {days} 天没有活动记录。"

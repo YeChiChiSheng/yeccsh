@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .. import paths
 from . import activity
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ def build_tree(entries: list[dict], projects: list[dict]) -> dict:
 
 
 def render_markdown(tree: dict, title: str, projects: list[dict]) -> str:
-    lines = [f"# {title}", "", f"> 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", ""]
+    lines = [f"# {title}", "", f"> 生成时间：{clock.now().strftime('%Y-%m-%d %H:%M:%S')}", ""]
     if not tree:
         lines += ["暂无记录。", ""]
     for pid in sorted(tree):
@@ -53,7 +54,7 @@ def render_markdown(tree: dict, title: str, projects: list[dict]) -> str:
 
 
 def output_path(kind: str, stamp: datetime | date | None = None) -> Path:
-    stamp = stamp or datetime.now()
+    stamp = stamp or clock.now()
     if kind == "daily":
         return paths.logs_dir() / "daily" / f"{stamp:%Y-%m-%d}.md"
     if kind == "weekly":
@@ -79,7 +80,7 @@ def _write(kind: str, title: str, entries: list[dict], projects: list[dict],
 
 
 def daily_log(projects: list[dict], day: date | None = None) -> Path:
-    day = day or datetime.now().date()
+    day = day or clock.now().date()
     start = datetime.combine(day, datetime.min.time())
     end = datetime.combine(day, datetime.max.time())
     entries = activity.read_activities(start.isoformat(), end.isoformat())
@@ -89,7 +90,7 @@ def daily_log(projects: list[dict], day: date | None = None) -> Path:
 
 
 def weekly_summary(projects: list[dict], reference: datetime | None = None) -> Path:
-    reference = reference or datetime.now()
+    reference = reference or clock.now()
     since = reference - timedelta(days=7)
     entries = activity.read_activities(since.isoformat(), reference.isoformat())
     out = _write("weekly", f"每周工作总结 · 截至 {reference:%Y-%m-%d}",
@@ -100,7 +101,7 @@ def weekly_summary(projects: list[dict], reference: datetime | None = None) -> P
 
 def monthly_summary(projects: list[dict], reference: datetime | None = None) -> Path:
     """生成月度总结。reference 指定所属月份（默认当前时刻）。"""
-    reference = reference or datetime.now()
+    reference = reference or clock.now()
     month_start = reference.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     next_month = (month_start + timedelta(days=32)).replace(day=1)
     month_end = min(reference, next_month - timedelta(seconds=1))

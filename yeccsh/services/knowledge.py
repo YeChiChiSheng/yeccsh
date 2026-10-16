@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .. import paths
 from . import activity, extract
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -122,7 +123,7 @@ class KnowledgeService:
             return self._rebuild_manifest()
 
     def _quarantine(self) -> str:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = clock.now().strftime("%Y%m%d_%H%M%S")
         bad = self._manifest_path.with_name(f"manifest.bad-{stamp}.json")
         try:
             self._manifest_path.rename(bad)
@@ -148,7 +149,7 @@ class KnowledgeService:
                 "name": p.name,
                 "path": str(p),
                 "project_id": "default",
-                "added_at": datetime.now().isoformat(timespec="seconds"),
+                "added_at": clock.now().isoformat(timespec="seconds"),
                 "indexed": False,
                 "chars": 0,
                 "index_note": "清单损坏后重建，请在右键菜单里重新抽取正文",
@@ -220,7 +221,7 @@ class KnowledgeService:
             "name": dest.name,
             "path": str(dest),
             "project_id": project_id,
-            "added_at": datetime.now().isoformat(timespec="seconds"),
+            "added_at": clock.now().isoformat(timespec="seconds"),
             "indexed": False,
             "chars": 0,
         }

@@ -14,6 +14,7 @@ from pathlib import Path
 from .. import paths
 from ..config import SECRET_PLACEHOLDER, Config
 from . import activity
+from .clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +80,7 @@ class BackupService:
     # ---- 备份 ----------------------------------------------------------
     def backup_today(self, tag: str = "manual") -> Path:
         """把当前配置 + 数据目录打包成一个 zip 备份（配置中的密钥会被打码）。"""
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = clock.now().strftime("%Y%m%d_%H%M%S")
         target = self.backup_dir() / f"{_BACKUP_PREFIX}_{tag}_{ts}.zip"
         # 先写 .part，成功后再改名：中断时不会留下一个「像有效备份」的坏 zip
         part = target.with_name(target.name + ".part")
@@ -238,7 +239,7 @@ class BackupService:
         """清理超过保留期的备份，返回删除数量。months<=0 表示不清理。"""
         if not months or months <= 0:
             return 0
-        cutoff = _months_ago(datetime.now(), months)
+        cutoff = _months_ago(clock.now(), months)
         removed = 0
         for p in self.list_backups():
             try:
@@ -262,7 +263,7 @@ class BackupService:
         from .summarize import build_tree, render_markdown
 
         if dest is None:
-            dest = paths.app_data_dir() / f"yeccsh_export_{datetime.now():%Y%m%d_%H%M%S}.md"
+            dest = paths.app_data_dir() / f"yeccsh_export_{clock.now():%Y%m%d_%H%M%S}.md"
         dest = Path(dest)
         projects = self.config.get("projects", [])
         entries = activity.read_activities()

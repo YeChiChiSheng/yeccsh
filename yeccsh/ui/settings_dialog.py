@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 
 from .. import paths
 from ..config import Config
+from ..services.clock import clock, resync_system_time
 from ..services import fonts as font_service
 from ..services import models as model_service
 from ..services.backup import BackupService, describe_error
@@ -216,6 +217,32 @@ class DataPage(QWidget):
         pg.addWidget(self.export_msgs_cb)
         layout.addWidget(privacy_group)
 
+        clock_group = QGroupBox("时间校准")
+        cg = QVBoxLayout(clock_group)
+        self.clock_status_label = QLabel("尚未校准")
+        self.clock_status_label.setObjectName("hint")
+        self.clock_status_label.setWordWrap(True)
+        cg.addWidget(self.clock_status_label)
+        self.clock_sync_cb = QCheckBox("启动时用网络时间校准（零权限，只影响本软件记录的时间戳）")
+        self.clock_fix_cb = QCheckBox("偏差过大时同步系统时钟（需管理员权限，会改动系统时间）")
+        cg.addWidget(self.clock_sync_cb)
+        cg.addWidget(self.clock_fix_cb)
+        clock_row = QHBoxLayout()
+        clock_row.addWidget(QLabel("提醒阈值："))
+        self.clock_threshold_spin = QSpinBox()
+        self.clock_threshold_spin.setRange(5, 3600)
+        self.clock_threshold_spin.setSuffix(" 秒")
+        self.clock_threshold_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self.clock_threshold_spin.setToolTip("与网络时间的偏差超过这个值才提醒")
+        self.clock_sync_btn = QPushButton("立即校准")
+        self.clock_fix_btn = QPushButton("同步系统时钟")
+        clock_row.addWidget(self.clock_threshold_spin)
+        clock_row.addStretch(1)
+        clock_row.addWidget(self.clock_sync_btn)
+        clock_row.addWidget(self.clock_fix_btn)
+        cg.addLayout(clock_row)
+        layout.addWidget(clock_group)
+
         list_group = QGroupBox("已有备份")
         lg = QVBoxLayout(list_group)
         self.backup_list = QListWidget()
@@ -242,6 +269,11 @@ class DataPage(QWidget):
         self.storage_edit.editingFinished.connect(self._on_storage)
         self.log_content_cb.toggled.connect(self._on_log_content)
         self.export_msgs_cb.toggled.connect(self._on_export_msgs)
+        self.clock_sync_cb.toggled.connect(self._on_clock_sync_toggled)
+        self.clock_fix_cb.toggled.connect(self._on_clock_fix_toggled)
+        self.clock_threshold_spin.valueChanged.connect(self._on_clock_threshold)
+        self.clock_sync_btn.clicked.connect(self._do_clock_sync)
+        self.clock_fix_btn.clicked.connect(self._do_fix_system_time)
         self.load()
 
     def _update_backup_cfg(self, **kw) -> None:
@@ -260,9 +292,79 @@ class DataPage(QWidget):
         )
         self._refresh_storage_hint()
         self._refresh_list()
+        self._load_clock_settings()
 
     def _on_include_knowledge(self, checked: bool) -> None:
         self._update_backup_cfg(include_knowledge=checked)
+
+    # ---- 时间校准 -------------------------------------------------------
+    def _load_clock_settings(self) -> None:
+        section = self.config.section("clock")
+        self.clock_sync_cb.setChecked(bool(section.get("sync_on_start", True)))
+        self.clock_fix_cb.setChecked(bool(section.get("fix_system_time", False)))
+        try:
+            threshold = int(section.get("notice_threshold", 60))
+        except (TypeError, ValueError):
+            threshold = 60
+        self.clock_threshold_spin.setValue(max(5, min(3600, threshold)))
+        self._refresh_clock_status()
+
+    def _refresh_clock_status(self) -> None:
+        status = clock.status()
+        if not status["synced"]:
+            detail = (f"（上次失败：{status['error']}）" if status["error"]
+                      else "（正在后台校准…）")
+            self.clock_status_label.setText(f"尚未校准{detail}")
+            return
+        when = (status["synced_at"] or "").replace("T", " ")
+        self.clock_status_label.setText(
+            f"{status['offset_text']}；校准时间 {when}；来源 {status['source']}"
+        )
+
+    def _update_clock_cfg(self, **kw) -> None:
+        self.config.update_section("clock", **kw)
+        self.config.save()
+
+    def _on_clock_sync_toggled(self, checked: bool) -> None:
+        self._update_clock_cfg(sync_on_start=checked)
+
+    def _on_clock_fix_toggled(self, checked: bool) -> None:
+        self._update_clock_cfg(fix_system_time=checked)
+
+    def _on_clock_threshold(self, value: int) -> None:
+        self._update_clock_cfg(notice_threshold=value)
+
+    def _do_clock_sync(self) -> None:
+        self.clock_sync_btn.setEnabled(False)
+        try:
+            ok = clock.sync()
+        finally:
+            self.clock_sync_btn.setEnabled(True)
+        self._refresh_clock_status()
+        if ok:
+            QMessageBox.information(self, "校准完成", clock.status()["offset_text"])
+        else:
+            QMessageBox.warning(
+                self, "校准失败",
+                f"没能取到网络时间，继续使用本机时间。\n{clock.last_error()}"
+            )
+
+    def _do_fix_system_time(self) -> None:
+        confirm = QMessageBox.question(
+            self, "同步系统时钟",
+            "这会调用 Windows 时间服务（w32tm /resync）修改系统时钟，需要管理员权限。\n"
+            "是否继续？"
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        ok, message = resync_system_time()
+        if ok:
+            clock.reset()
+            clock.sync()
+            self._refresh_clock_status()
+            QMessageBox.information(self, "系统时钟已同步", message)
+        else:
+            QMessageBox.warning(self, "同步失败", message)
 
     def _refresh_storage_hint(self) -> None:
         if paths.storage_fallback():

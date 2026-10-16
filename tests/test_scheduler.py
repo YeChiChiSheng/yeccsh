@@ -18,17 +18,24 @@ class Frozen(real_datetime):
     """把 now() 冻结到 2026-10-31 20:00（周六、月末）。"""
 
 
+class FrozenClock:
+    """把 clock.now() 固定在某个时刻，用来替代真实（校准后的）时钟。"""
+
+    def __init__(self, moment):
+        self._moment = moment
+
+    def now(self):
+        return self._moment
+
+
 @pytest.fixture
 def frozen(monkeypatch):
-    """把 scheduler 与 summarize 里的 datetime 冻结到 2026-10-31 20:00。"""
-    class FrozenNow(real_datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 10, 31, 20, 0, 0)
-
-    monkeypatch.setattr(scheduler_module, "datetime", FrozenNow)
-    monkeypatch.setattr(summarize_module, "datetime", FrozenNow)
-    return FrozenNow
+    """把 scheduler 与 summarize 用的时钟冻结到 2026-10-31 20:00。"""
+    moment = real_datetime(2026, 10, 31, 20, 0, 0)
+    fake = FrozenClock(moment)
+    monkeypatch.setattr(scheduler_module, "clock", fake)
+    monkeypatch.setattr(summarize_module, "clock", fake)
+    return moment
 
 
 def _write_activity(day: str, content: str = "活动"):

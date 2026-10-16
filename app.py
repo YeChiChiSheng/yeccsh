@@ -13,6 +13,7 @@ from yeccsh.config import Config
 from yeccsh.logging_setup import get_logger, setup_logging
 from yeccsh.services import activity
 from yeccsh.services.backup import BackupService
+from yeccsh.services.clock import clock
 from yeccsh.services.knowledge import KnowledgeService
 from yeccsh.services.messages import MessageStore
 from yeccsh.services.scheduler import TaskScheduler
@@ -75,6 +76,11 @@ def main() -> int:
 
     apply_theme(app, config.get("theme"), config.get("font_family"),
                 config.get("font_size"))
+
+    # 后台校准时间（零权限、不改系统时钟）；失败会自动退回本机时间
+    if config.section("clock").get("sync_on_start", True):
+        clock.sync_async()
+        log.info("已开始后台时间校准")
 
     services = {
         "backup": BackupService(config),

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths
+from .services.clock import clock
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,14 @@ DEFAULTS: dict[str, Any] = {
         "send_wechat_message": False,
         "max_rounds": 5,       # 一次提问最多允许的工具往返轮数
         "workdir": "",         # 文件类工具允许操作的根目录，空 = 用户主目录
+    },
+    "clock": {
+        # 启动时用网络时间校准内部时间戳（零权限、不改系统时钟）
+        "sync_on_start": True,
+        # 偏差过大时调用 Windows 时间服务修正系统时钟（需要管理员权限）
+        "fix_system_time": False,
+        # 偏差超过多少秒才提醒用户
+        "notice_threshold": 60,
     },
     "providers": [],           # 大模型接入配置
     "skills": [
@@ -111,7 +120,7 @@ class Config:
         return data
 
     def _quarantine(self, exc: Exception) -> str:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = clock.now().strftime("%Y%m%d_%H%M%S")
         bad = self._path.with_name(f"{self._path.stem}.bad-{stamp}{self._path.suffix}")
         try:
             self._path.rename(bad)
@@ -258,7 +267,7 @@ class Config:
             "project_id": project_id,
             "title": title,
             "contact": contact,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "created_at": clock.now().isoformat(timespec="seconds"),
         }
         self._data.setdefault("sessions", []).append(session)
         self.save()
