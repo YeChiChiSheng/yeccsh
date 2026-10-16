@@ -1237,22 +1237,40 @@ class MainWindow(QWidget):
         return True
 
     def _check_clock_status(self) -> None:
-        """时间校准完成后提示一次偏差（按开关决定是否尝试同步系统时钟）。"""
+        """启动核对完成后：必要时校正系统时钟；改不动就用网络时间兜底。"""
         if getattr(self, "_clock_checked", False):
             return
         status = clock.status()
         if not status["synced"] and not status["error"]:
-            return  # 还在后台校准
+            return  # 还在后台核对
         self._clock_checked = True
-        if abs(status["offset"]) < self._clock_threshold():
+
+        offset = status["offset"]
+        threshold = self._clock_threshold()
+        if abs(offset) < threshold:
+            log.info("时间偏差在阈值内：%s", status["offset_text"])
             return
+
+        section = self.config.section("clock")
         text = f"时间校准：{status['offset_text']}"
-        if self.config.section("clock").get("fix_system_time", False):
+        if clock.mode() == "network":
+            text += "；当前使用网络时间偏移（可在 设置 → 数据设置 → 时间校准 改回跟随系统时间）"
+        elif section.get("fix_system_time", True):
             ok, message = resync_system_time()
-            text += f"；已尝试同步系统时钟：{'成功' if ok else '失败'}（{message}）"
-            log.info("系统时间同步结果：%s / %s", ok, message)
+            if ok:
+                clock.reset()  # 系统时钟已校正：软件直接跟随系统时间
+                text += f"；已校正系统时钟（{message}）"
+                log.info("系统时钟已校正：%s", message)
+            else:
+                # 改不动系统时钟也不能让日期记错：本次会话退回网络时间
+                clock.set_mode("network")
+                text += (f"；校正系统时钟失败（{message}），"
+                         "本次会话改用网络时间记录，以免日期出错")
+                log.warning("系统时钟校正失败，已退回网络时间：%s", message)
         else:
-            text += "；可在 设置 → 数据设置 中处理（改系统时钟需要管理员权限）"
+            clock.set_mode("network")
+            text += "；未开启自动校正，本次会话改用网络时间记录"
+
         self.set_hint(text)
         log.warning("%s", text)
 

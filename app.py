@@ -77,10 +77,11 @@ def main() -> int:
     apply_theme(app, config.get("theme"), config.get("font_family"),
                 config.get("font_size"))
 
-    # 后台校准时间（零权限、不改系统时钟）；失败会自动退回本机时间
+    # 时间基准：默认跟随系统时间（启动时核对本机时钟，必要时校正系统时钟）
+    clock.set_mode(config.section("clock").get("source", "system"))
     if config.section("clock").get("sync_on_start", True):
         clock.sync_async()
-        log.info("已开始后台时间校准")
+        log.info("已开始后台时间核对（基准：%s）", clock.status()["mode_text"])
 
     services = {
         "backup": BackupService(config),

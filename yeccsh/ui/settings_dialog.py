@@ -223,8 +223,15 @@ class DataPage(QWidget):
         self.clock_status_label.setObjectName("hint")
         self.clock_status_label.setWordWrap(True)
         cg.addWidget(self.clock_status_label)
-        self.clock_sync_cb = QCheckBox("启动时用网络时间校准（零权限，只影响本软件记录的时间戳）")
-        self.clock_fix_cb = QCheckBox("偏差过大时同步系统时钟（需管理员权限，会改动系统时间）")
+
+        cg.addWidget(QLabel("软件内的时间基准："))
+        self.clock_system_rb = QRadioButton("跟随系统时间（记录与系统时钟一致，推荐）")
+        self.clock_network_rb = QRadioButton("使用网络时间偏移（本机时钟改不动时用）")
+        cg.addWidget(self.clock_system_rb)
+        cg.addWidget(self.clock_network_rb)
+
+        self.clock_sync_cb = QCheckBox("启动时读取标准时间，核对本机时钟")
+        self.clock_fix_cb = QCheckBox("偏差过大时校正系统时钟（需管理员权限）")
         cg.addWidget(self.clock_sync_cb)
         cg.addWidget(self.clock_fix_cb)
         clock_row = QHBoxLayout()
@@ -271,6 +278,7 @@ class DataPage(QWidget):
         self.export_msgs_cb.toggled.connect(self._on_export_msgs)
         self.clock_sync_cb.toggled.connect(self._on_clock_sync_toggled)
         self.clock_fix_cb.toggled.connect(self._on_clock_fix_toggled)
+        self.clock_system_rb.toggled.connect(self._on_clock_source)
         self.clock_threshold_spin.valueChanged.connect(self._on_clock_threshold)
         self.clock_sync_btn.clicked.connect(self._do_clock_sync)
         self.clock_fix_btn.clicked.connect(self._do_fix_system_time)
@@ -300,8 +308,12 @@ class DataPage(QWidget):
     # ---- 时间校准 -------------------------------------------------------
     def _load_clock_settings(self) -> None:
         section = self.config.section("clock")
+        if str(section.get("source", "system")) == "network":
+            self.clock_network_rb.setChecked(True)
+        else:
+            self.clock_system_rb.setChecked(True)
         self.clock_sync_cb.setChecked(bool(section.get("sync_on_start", True)))
-        self.clock_fix_cb.setChecked(bool(section.get("fix_system_time", False)))
+        self.clock_fix_cb.setChecked(bool(section.get("fix_system_time", True)))
         try:
             threshold = int(section.get("notice_threshold", 60))
         except (TypeError, ValueError):
@@ -311,15 +323,28 @@ class DataPage(QWidget):
 
     def _refresh_clock_status(self) -> None:
         status = clock.status()
+        mode = status["mode_text"]
         if not status["synced"]:
             detail = (f"（上次失败：{status['error']}）" if status["error"]
-                      else "（正在后台校准…）")
-            self.clock_status_label.setText(f"尚未校准{detail}")
+                      else "（正在后台核对…）")
+            self.clock_status_label.setText(f"尚未校准　·　基准：{mode}{detail}")
             return
         when = (status["synced_at"] or "").replace("T", " ")
         self.clock_status_label.setText(
-            f"{status['offset_text']}；校准时间 {when}；来源 {status['source']}"
+            f"基准：{mode}　·　{status['offset_text']}　·　"
+            f"核对时间 {when}（来源 {status['source']}）"
         )
+
+    def _on_clock_source(self, checked: bool = False) -> None:
+        if self.clock_network_rb.isChecked():
+            mode = "network"
+        elif self.clock_system_rb.isChecked():
+            mode = "system"
+        else:
+            return  # 单选切换过程中的空档，忽略
+        self._update_clock_cfg(source=mode)
+        clock.set_mode(mode)
+        self._refresh_clock_status()
 
     def _update_clock_cfg(self, **kw) -> None:
         self.config.update_section("clock", **kw)

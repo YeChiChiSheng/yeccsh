@@ -1,4 +1,4 @@
-"""时间校准：偏差计算、校准失败降级、系统时间同步。"""
+"""时间校准：时间基准、偏差计算、校准失败降级、系统时钟校正。"""
 from __future__ import annotations
 
 import http.server
@@ -8,8 +8,11 @@ from email.utils import format_datetime
 
 import pytest
 
+import yeccsh.services.clock as clock_module
 from yeccsh.services.clock import (
     NOTICE_THRESHOLD_SECONDS,
+    SOURCE_NETWORK,
+    SOURCE_SYSTEM,
     Clock,
     describe_offset,
     resync_system_time,
@@ -48,46 +51,76 @@ def time_server():
         server.server_close()
 
 
-# ---------------- 基本行为 ----------------
-def test_clock_starts_uncalibrated():
+@pytest.fixture(autouse=True)
+def _reset_global_clock():
+    """全局 clock 是单例，测试之间必须复位。"""
+    clock_module.clock.reset()
+    clock_module.clock.set_mode(SOURCE_SYSTEM)
+    yield
+    clock_module.clock.reset()
+    clock_module.clock.set_mode(SOURCE_SYSTEM)
+
+
+# ---------------- 时间基准 ----------------
+def test_default_mode_follows_system_time():
     c = Clock()
-    assert c.offset_seconds() == 0
-    assert c.synced() is False
-    assert c.status()["needs_attention"] is False
-    # 未校准时就是本机时间
+    assert c.mode() == SOURCE_SYSTEM
+    assert c.status()["mode_text"] == "跟随系统时间"
+    # 跟随系统时，即使有偏差也直接用系统时间
+    c.set_offset(3600)
     assert abs((c.now() - datetime.now()).total_seconds()) < 1
 
 
-def test_clock_applies_offset():
+def test_network_mode_applies_offset():
     c = Clock()
+    c.set_mode(SOURCE_NETWORK)
     c.set_offset(120)
-    assert c.offset_seconds() == 120
+    assert c.mode() == SOURCE_NETWORK
     assert abs((c.now() - (datetime.now() + timedelta(seconds=120))).total_seconds()) < 1
-    assert c.synced() is True
-    assert c.status()["needs_attention"] is True
+    assert c.status()["mode_text"] == "使用网络时间偏移"
 
 
-def test_clock_negative_offset():
+def test_network_mode_negative_offset():
     c = Clock()
+    c.set_mode(SOURCE_NETWORK)
     c.set_offset(-3600)
     assert c.status()["offset_text"].startswith("网络时间比本机时间慢")
 
 
-def test_today_uses_offset():
+def test_mode_switching_is_immediate():
     c = Clock()
-    c.set_offset(0)
-    today = c.today()
-    assert today == datetime.now().date()
-    # 偏移一天后「今天」应该跟着变
+    c.set_offset(600)
+    assert abs((c.now() - datetime.now()).total_seconds()) < 1  # 跟随系统
+    c.set_mode(SOURCE_NETWORK)
+    assert (c.now() - datetime.now()).total_seconds() > 590      # 切到网络偏移
+    c.set_mode(SOURCE_SYSTEM)
+    assert abs((c.now() - datetime.now()).total_seconds()) < 1   # 切回来
+
+
+def test_set_mode_normalizes_unknown_values():
+    c = Clock()
+    c.set_mode("乱七八糟")
+    assert c.mode() == SOURCE_SYSTEM
+    c.set_mode(SOURCE_NETWORK)
+    assert c.mode() == SOURCE_NETWORK
+
+
+def test_today_uses_offset_only_in_network_mode():
+    c = Clock()
+    today = datetime.now().date()
     c.set_offset(25 * 3600)
+    assert c.today() == today, "跟随系统时间时「今天」就是系统的今天"
+    c.set_mode(SOURCE_NETWORK)
     assert c.today() == today + timedelta(days=1)
 
 
 def test_reset_clears_state():
     c = Clock()
+    c.set_mode(SOURCE_NETWORK)
     c.set_offset(300)
     c.reset()
     assert c.offset_seconds() == 0 and c.synced() is False
+    assert c.mode() == SOURCE_NETWORK, "reset 只清偏差，不该改基准"
 
 
 # ---------------- 校准 ----------------
@@ -124,8 +157,8 @@ def test_sync_failure_keeps_previous_state():
     assert c.last_error(), "应记录失败原因"
 
 
-def test_sync_rejects_absurd_skew(time_server, monkeypatch):
-    """偏差大到不可信（服务器时间戳被垃圾网关改过）时应拒绝采纳。"""
+def test_sync_rejects_absurd_skew(time_server):
+    """偏差大到不可信（响应头被垃圾网关改过）时应拒绝采纳。"""
     FakeTimeServer.skew_seconds = 200 * 24 * 3600.0
     c = Clock()
     assert c.sync(sources=[time_server], timeout=3) is False
@@ -140,7 +173,7 @@ def test_sync_async_does_not_block(time_server):
     assert c.status()["synced"] is True
 
 
-# ---------------- 文案与系统同步 ----------------
+# ---------------- 文案与系统时钟校正 ----------------
 def test_describe_offset_texts():
     assert "一致" in describe_offset(0)
     assert "不到 1 秒" in describe_offset(0.4)
@@ -155,20 +188,17 @@ def test_notice_threshold_is_sane():
 
 
 def test_resync_system_time_handles_missing_command(monkeypatch):
-    import yeccsh.services.clock as clock_module
-
     def boom(*args, **kwargs):
         raise FileNotFoundError("没有 w32tm")
 
     monkeypatch.setattr(clock_module.subprocess, "run", boom)
+    monkeypatch.setattr(clock_module.os, "name", "nt")
     ok, message = resync_system_time(timeout=1)
     assert ok is False
     assert "w32tm" in message
 
 
 def test_resync_system_time_reports_success(monkeypatch):
-    import yeccsh.services.clock as clock_module
-
     class Completed:
         returncode = 0
         stdout = "正在发送时间同步命令…\n命令成功完成。".encode("gbk")
@@ -182,11 +212,9 @@ def test_resync_system_time_reports_success(monkeypatch):
 
 
 def test_resync_system_time_hints_on_permission_error(monkeypatch):
-    import yeccsh.services.clock as clock_module
-
     class Completed:
         returncode = 5
-        stdout = "".encode("gbk")
+        stdout = b""
         stderr = "拒绝访问。(0x80070005)".encode("gbk")
 
     monkeypatch.setattr(clock_module.subprocess, "run", lambda *a, **k: Completed())
@@ -197,21 +225,24 @@ def test_resync_system_time_hints_on_permission_error(monkeypatch):
 
 
 def test_resync_system_time_on_other_platform(monkeypatch):
-    import yeccsh.services.clock as clock_module
-
     monkeypatch.setattr(clock_module.os, "name", "posix")
     ok, message = resync_system_time(timeout=1)
     assert ok is False and "Windows" in message
 
 
-# ---------------- 校准真的被各处用上 ----------------
+# ---------------- 校准结果真的被各处用上（网络基准下） ----------------
+def _network_clock(offset: float) -> Clock:
+    c = Clock()
+    c.set_mode(SOURCE_NETWORK)
+    c.set_offset(offset)
+    return c
+
 
 def test_activity_log_uses_calibrated_clock(monkeypatch):
-    """活动日志的时间戳必须来自校准后的时钟，否则日报/周报的日期会错。"""
+    """网络基准下，活动日志的时间戳必须来自校准后的时钟。"""
     import yeccsh.services.activity as activity_module
 
-    fake = Clock()
-    fake.set_offset(3600)  # 校准结果：本机比网络慢 1 小时
+    fake = _network_clock(3600)  # 本机比网络慢 1 小时
     monkeypatch.setattr(activity_module, "clock", fake)
 
     entry = activity_module.log_activity("p1", "wechat", "校准后的记录")
@@ -220,11 +251,23 @@ def test_activity_log_uses_calibrated_clock(monkeypatch):
     assert 3500 < delta < 3700, f"时间戳应为校准后的时间，实际偏差 {delta:.0f} 秒"
 
 
+def test_activity_log_follows_system_in_default_mode(monkeypatch):
+    """默认（跟随系统）模式下，时间戳就是系统时间。"""
+    import yeccsh.services.activity as activity_module
+
+    fake = Clock()
+    fake.set_offset(3600)  # 即便有偏差，跟随系统时不生效
+    monkeypatch.setattr(activity_module, "clock", fake)
+
+    entry = activity_module.log_activity("p1", "wechat", "跟随系统")
+    delta = (datetime.fromisoformat(entry["ts"]) - datetime.now()).total_seconds()
+    assert abs(delta) < 2
+
+
 def test_message_timestamp_uses_calibrated_clock(monkeypatch, tmp_path):
     import yeccsh.services.messages as messages_module
 
-    fake = Clock()
-    fake.set_offset(-7200)
+    fake = _network_clock(-7200)
     monkeypatch.setattr(messages_module, "clock", fake)
 
     store = messages_module.MessageStore(tmp_path / "m.jsonl")
@@ -237,8 +280,7 @@ def test_message_timestamp_uses_calibrated_clock(monkeypatch, tmp_path):
 def test_summarize_output_path_uses_calibrated_clock(monkeypatch):
     import yeccsh.services.summarize as summarize_module
 
-    fake = Clock()
-    fake.set_offset(26 * 3600)  # 网络时间比本机快一天多：日报日期应跟着变
+    fake = _network_clock(26 * 3600)  # 网络时间比本机快一天多：日报日期应跟着变
     monkeypatch.setattr(summarize_module, "clock", fake)
 
     expected = (datetime.now() + timedelta(hours=26)).date()

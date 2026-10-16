@@ -62,11 +62,13 @@ DEFAULTS: dict[str, Any] = {
         "workdir": "",         # 文件类工具允许操作的根目录，空 = 用户主目录
     },
     "clock": {
-        # 启动时用网络时间校准内部时间戳（零权限、不改系统时钟）
+        # 启动时读取标准时间，核对本机时钟准不准
         "sync_on_start": True,
-        # 偏差过大时调用 Windows 时间服务修正系统时钟（需要管理员权限）
-        "fix_system_time": False,
-        # 偏差超过多少秒才提醒用户
+        # 软件内的时间基准：system = 跟随系统时间（默认）；network = 用网络时间偏移兜底
+        "source": "system",
+        # 偏差过大时自动校正系统时钟（需要管理员权限）
+        "fix_system_time": True,
+        # 偏差超过多少秒才提醒并触发校正
         "notice_threshold": 60,
     },
     "providers": [],           # 大模型接入配置

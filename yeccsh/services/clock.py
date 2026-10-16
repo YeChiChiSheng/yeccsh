@@ -1,18 +1,18 @@
-"""时间校准：让应用内部的时间戳基于网络标准时间，而不是完全信任本机时钟。
+"""时间校准：启动时核对本机时间，并让软件内的时间与系统时间保持一致。
 
-两层能力，默认只做第一层：
+两种工作方式（设置 → 数据设置 → 时间校准 里可选）：
 
-1. **内部校准（默认开启，零权限）**
-   启动后在后台请求一个公开站点，读取 HTTP 响应的 `Date` 头（RFC 7231 规定的标准时间），
-   算出「网络时间 − 本机时间」的偏差，之后所有时间戳与日期判断都用校准后的时间。
-   不改动系统时钟，也不需要任何权限。
+1. `system`（默认）—— **软件内时间直接跟随系统时间**。
+   启动时读一次网络标准时间（HTTP `Date` 头）来判断本机准不准；
+   偏差超过阈值就校正系统时钟（`w32tm /resync`，需要管理员权限）。
+   校正成功后软件与系统、与其它程序看到的是同一个时间。
 
-2. **系统级同步（默认关闭，需用户开启且需管理员权限）**
-   偏差超过阈值时调用 Windows 时间服务（`w32tm /resync`）修正系统时钟。
-   注意：定时任务的 cron 触发时刻由系统时钟决定，内部校准改变不了它 ——
-   所以本机时间偏差很大时，真正需要的是这一层。
+2. `network` —— **用网络时间偏移兜底**。
+   当本机时钟改不动（没有管理员权限、时间服务被禁用等）时使用：
+   软件内部记录的时间戳按网络时间走，保证活动日志、日报日期不出错。
+   代价是软件记录的时间可能与系统显示的时间不一致。
 
-校准失败不会影响应用运行：偏差保持 0，一切退回本机时间。
+任何情况下校准失败都不会影响应用运行，只会退回系统时间。
 """
 from __future__ import annotations
 
@@ -35,7 +35,11 @@ DEFAULT_TIME_SOURCES = (
     "https://www.microsoft.com",
 )
 
-# 偏差超过这个秒数才值得提醒用户（秒级误差对记录没影响）
+# 时间基准
+SOURCE_SYSTEM = "system"
+SOURCE_NETWORK = "network"
+
+# 偏差超过这个秒数才值得提醒/校正（秒级误差对记录没影响）
 NOTICE_THRESHOLD_SECONDS = 60
 # 偏差超过这个量级就认为校准结果不可信（例如本机时间差了几个月）
 SANITY_LIMIT_SECONDS = 7 * 24 * 3600
@@ -44,17 +48,31 @@ SANITY_LIMIT_SECONDS = 7 * 24 * 3600
 class Clock:
     def __init__(self) -> None:
         self._offset = 0.0
+        self._mode = SOURCE_SYSTEM
         self._synced_at: datetime | None = None
         self._source = ""
         self._last_error = ""
         self._lock = threading.RLock()
 
+    # ---- 时间基准 -------------------------------------------------------
+    def set_mode(self, mode: str) -> None:
+        """system = 直接用系统时间；network = 用网络时间偏移。"""
+        normalized = SOURCE_NETWORK if str(mode) == SOURCE_NETWORK else SOURCE_SYSTEM
+        with self._lock:
+            if self._mode != normalized:
+                log.info("时间基准切换为：%s", normalized)
+            self._mode = normalized
+
+    def mode(self) -> str:
+        with self._lock:
+            return self._mode
+
     # ---- 读取 ----------------------------------------------------------
     def now(self) -> datetime:
-        """当前时间（已按网络时间校准）。"""
+        """当前时间。跟随系统时就是系统时间；网络模式下是校准后的时间。"""
         with self._lock:
-            offset = self._offset
-        if not offset:
+            mode, offset = self._mode, self._offset
+        if mode == SOURCE_SYSTEM or not offset:
             return datetime.now()
         return datetime.now() + timedelta(seconds=offset)
 
@@ -82,6 +100,7 @@ class Clock:
             self._last_error = ""
 
     def reset(self) -> None:
+        """清掉偏差（系统时钟被校正过之后应该调用）。"""
         with self._lock:
             self._offset = 0.0
             self._synced_at = None
@@ -94,7 +113,10 @@ class Clock:
             synced_at = self._synced_at
             source = self._source
             error = self._last_error
+            mode = self._mode
         return {
+            "mode": mode,
+            "mode_text": "跟随系统时间" if mode == SOURCE_SYSTEM else "使用网络时间偏移",
             "offset": offset,
             "offset_text": describe_offset(offset),
             "synced": synced_at is not None,
@@ -107,7 +129,7 @@ class Clock:
     # ---- 校准 ----------------------------------------------------------
     def sync(self, sources: Iterable[str] | None = None, timeout: float = 4.0,
              total_timeout: float = 10.0) -> bool:
-        """用 HTTP Date 头校准内部时间。任一来源成功即返回 True；全部失败保持原状。
+        """读取网络标准时间并记录偏差。任一来源成功即返回 True；全部失败保持原状。
 
         总耗时有上限：断网时不能让「正在校准…」一直挂着。
         """
@@ -153,7 +175,7 @@ class Clock:
             self._synced_at = datetime.now()
             self._source = url
             self._last_error = ""
-        log.info("时间已校准：本机偏差 %.1f 秒（来源 %s）", offset, url)
+        log.info("时间已核对：本机偏差 %.1f 秒（来源 %s）", offset, url)
         return True
 
     def sync_async(self, sources: Iterable[str] | None = None) -> threading.Thread:
@@ -171,7 +193,7 @@ def describe_offset(offset: float) -> str:
     direction = "快" if offset > 0 else "慢"
     seconds = abs(offset)
     if seconds < 1:
-        return f"与本机时间相差不到 1 秒"
+        return "与本机时间相差不到 1 秒"
     if seconds < 60:
         return f"网络时间比本机时间{direction} {seconds:.0f} 秒"
     if seconds < 3600:

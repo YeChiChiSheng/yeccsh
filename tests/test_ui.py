@@ -953,25 +953,36 @@ def test_data_page_clock_settings_persist(window, config, services, scheduler, q
                          current_project="默认项目")
     page = dlg.stack.widget(1)
     try:
-        assert page.clock_sync_cb.isChecked() is True, "默认应在启动时校准"
-        assert page.clock_fix_cb.isChecked() is False, "默认不该改动系统时钟"
+        assert page.clock_sync_cb.isChecked() is True, "默认启动时核对时间"
+        assert page.clock_fix_cb.isChecked() is True, "默认允许校正系统时钟"
+        assert page.clock_system_rb.isChecked() is True, "默认跟随系统时间"
+
+        page.clock_network_rb.setChecked(True)
+        assert config.section("clock").get("source") == "network"
+        assert clock.mode() == "network"
+
+        page.clock_system_rb.setChecked(True)
+        assert config.section("clock").get("source") == "system"
+        assert clock.mode() == "system"
 
         page.clock_sync_cb.setChecked(False)
         assert config.section("clock").get("sync_on_start") is False
-        page.clock_fix_cb.setChecked(True)
-        assert config.section("clock").get("fix_system_time") is True
+        page.clock_fix_cb.setChecked(False)
+        assert config.section("clock").get("fix_system_time") is False
         page.clock_threshold_spin.setValue(120)
         assert config.section("clock").get("notice_threshold") == 120
 
         clock.set_offset(300)
         page._refresh_clock_status()
         assert "快" in page.clock_status_label.text()
+        assert "跟随系统时间" in page.clock_status_label.text()
     finally:
         clock.reset()
+        clock.set_mode("system")
 
 
-def test_clock_notice_after_calibration(window, config, monkeypatch):
-    """偏差大时给出提示；开了「同步系统时钟」才会真的去动系统时钟。"""
+def test_clock_fixes_system_time_when_offset_large(window, config, monkeypatch):
+    """默认（跟随系统）下偏差大就直接校正系统时钟，校正后软件时间就是准的。"""
     from yeccsh.services.clock import Clock
 
     fake = Clock()
@@ -984,20 +995,56 @@ def test_clock_notice_after_calibration(window, config, monkeypatch):
 
     monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
     monkeypatch.setattr("yeccsh.ui.main_window.resync_system_time", fake_resync)
-    config.update_section("clock", fix_system_time=False)
+    config.update_section("clock", source="system", fix_system_time=True)
     window._clock_checked = False
     window.set_hint("")
 
     window._check_clock_status()
-    assert "时间校准" in window.hint_label.text()
-    assert "15.0 分钟" in window.hint_label.text()
-    assert called["n"] == 0, "没开启开关就不该碰系统时钟"
-
-    config.update_section("clock", fix_system_time=True)
-    window._clock_checked = False
-    window._check_clock_status()
     assert called["n"] == 1
-    assert "已尝试同步系统时钟：成功" in window.hint_label.text()
+    assert "已校正系统时钟" in window.hint_label.text()
+    assert fake.offset_seconds() == 0, "系统时钟已校正，不该再留着偏差"
+    assert fake.mode() == "system"
+
+
+def test_clock_falls_back_to_network_when_fix_fails(window, config, monkeypatch):
+    """校正不了系统时钟时退回网络时间，保证记录里的日期不出错。"""
+    from yeccsh.services.clock import Clock
+
+    fake = Clock()
+    fake.set_offset(900)
+    monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
+    monkeypatch.setattr(
+        "yeccsh.ui.main_window.resync_system_time",
+        lambda timeout=30: (False, "拒绝访问（需要以管理员身份运行本程序）"),
+    )
+    config.update_section("clock", source="system", fix_system_time=True)
+    window._clock_checked = False
+
+    window._check_clock_status()
+    assert "失败" in window.hint_label.text()
+    assert "网络时间" in window.hint_label.text()
+    assert fake.mode() == "network"
+
+
+def test_clock_never_touches_system_time_when_switch_off(window, config, monkeypatch):
+    from yeccsh.services.clock import Clock
+
+    fake = Clock()
+    fake.set_offset(900)
+    called = {"n": 0}
+
+    def fake_resync(timeout=30):
+        called["n"] += 1
+        return True, "ok"
+
+    monkeypatch.setattr("yeccsh.ui.main_window.clock", fake)
+    monkeypatch.setattr("yeccsh.ui.main_window.resync_system_time", fake_resync)
+    config.update_section("clock", source="system", fix_system_time=False)
+    window._clock_checked = False
+
+    window._check_clock_status()
+    assert called["n"] == 0, "关掉开关就不该碰系统时钟"
+    assert fake.mode() == "network"
 
 
 def test_clock_notice_skipped_for_small_offset(window, monkeypatch):
