@@ -1157,3 +1157,91 @@ def test_telegram_privacy_switch_applies(window, config, services):
     texts = [e.get("content", "") for e in activity.read_activities()]
     assert not any("绝密内容不该进日志" in t for t in texts)
     config.update_section("privacy", log_message_content=True)
+
+
+# ---------------- 双监听状态行（微信 / TG） ----------------
+
+def test_two_status_rows_exist(window):
+    assert hasattr(window, "telegram_status_label")
+    assert hasattr(window, "telegram_toggle_btn")
+    assert "TG监听" in window.telegram_status_label.text()
+    assert "微信监听" in window.wechat_status_label.text()
+
+
+def test_wechat_status_text_is_dynamic(window, services):
+    """"监听中时显示「微信监听运行中」，停下则显示「微信监听未启动」。"""
+    svc = services["wechat"]
+    svc._module = object()
+    svc._module_checked = True
+    svc._listening = True
+    svc._last_error = ""
+    window._update_wechat_status()
+    assert window.wechat_status_label.text().startswith("微信监听运行中")
+    assert window.wechat_toggle_btn.text() == "停止微信监听"
+
+    svc._listening = False
+    window._update_wechat_status()
+    assert window.wechat_status_label.text() == "微信监听未启动"
+    assert window.wechat_toggle_btn.text() == "启动微信监听"
+
+
+def test_telegram_status_shows_not_logged_in(window, config, services):
+    config.update_section("telegram", api_id="123", api_hash="abc", phone="+8613")
+    window._update_telegram_status()
+    assert window.telegram_status_label.text() == "TG监听未登录"
+    assert window.telegram_toggle_btn.text() == "启动 TG 监听"
+
+
+def test_telegram_status_shows_running(window, services):
+    svc = services["telegram"]
+    svc._authorized = True
+    svc._me = "张三"
+    svc._listening = True
+    svc._last_message_at = "2026-10-17T09:30:00"
+    window._update_telegram_status()
+    assert window.telegram_status_label.text().startswith("TG监听运行中")
+    assert "最近消息 09:30:00" in window.telegram_status_label.text()
+    assert window.telegram_toggle_btn.text() == "停止 TG 监听"
+
+
+def test_telegram_status_shows_error(window, services):
+    svc = services["telegram"]
+    svc._authorized = True
+    svc._last_error = "无法连接 Telegram（如需代理请在设置里填写）"
+    window._update_telegram_status()
+    assert window.telegram_status_label.text() == "TG监听异常"
+    assert window.telegram_toggle_btn.isEnabled() is True
+
+
+def test_telegram_status_when_not_installed(window, services, monkeypatch):
+    monkeypatch.setattr(services["telegram"], "installed", lambda: False)
+    window._update_telegram_status()
+    assert "未安装 telethon" in window.telegram_status_label.text()
+
+
+def test_toggle_telegram_prompts_when_unconfigured(window, config, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    config.update_section("telegram", enabled=False)
+    shown = {}
+    monkeypatch.setattr(
+        QMessageBox, "information",
+        lambda parent, title, text, *a, **k: shown.update(title=title, text=text))
+    window._toggle_telegram_listening()
+    assert "Telegram" in shown.get("title", "")
+    assert "设置" in shown.get("text", "")
+
+
+def test_toggle_telegram_stops_when_listening(window, config, services, monkeypatch):
+    svc = services["telegram"]
+    svc._listening = True
+
+    def fake_stop():
+        svc._listening = False    # 真实 stop() 会把状态改掉，mock 也要模拟
+
+    monkeypatch.setattr(svc, "stop", fake_stop)
+    window._toggle_telegram_listening()
+    assert config.section("telegram").get("enabled") is False
+    assert svc.listening() is False
+    assert window.telegram_toggle_btn.text() == "启动 TG 监听"
+    assert window.telegram_status_label.text().startswith("TG监听未")

@@ -133,18 +133,23 @@ def _http_json(method: str, url: str, payload: dict | None = None,
 
 
 def _stream_lines(request: urllib.request.Request, on_delta: DeltaCallback | None,
-                  parse: ParseCallback, timeout: int = 300) -> tuple[str, dict]:
+                  parse: ParseCallback, timeout: int = 300,
+                  retries: int = 1) -> tuple[str, dict]:
     """读取 SSE / NDJSON 流式响应。
 
     parse(data, acc) 负责累积工具调用并返回本行的文本分片；
     解析不到任何有效数据时抛 ProviderError，而不是静默返回空串。
+
+    连接层抖动（本地服务刚起来、连接被中止）会重试一次 —— 但**只在还没流出任何内容时**，
+    否则用户会看到重复的文字。
     """
     chunks: list[str] = []
-    raw_preview: list[str] = []
-    acc: dict = {}
-    parsed = 0
-    saw_done = False
-    try:
+
+    def once() -> tuple[str, dict]:
+        acc: dict = {}
+        raw_preview: list[str] = []
+        parsed = 0
+        saw_done = False
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", "ignore").strip()
@@ -176,22 +181,33 @@ def _stream_lines(request: urllib.request.Request, on_delta: DeltaCallback | Non
                         on_delta(chunk)
                 if data.get("done") is True:
                     break
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "ignore")[:300]
-        except Exception:
-            pass
-        raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
-    except ProviderError:
-        raise
-    except Exception as exc:
-        raise ProviderError(_friendly_error(exc)) from exc
 
-    if parsed == 0 and not saw_done:
-        preview = " | ".join(raw_preview)[:200] or "(空响应)"
-        raise ProviderError(f"响应不是有效的流式数据（可能是代理/网关拦截）：{preview}")
-    return "".join(chunks), acc
+        if parsed == 0 and not saw_done:
+            preview = " | ".join(raw_preview)[:200] or "(空响应)"
+            raise ProviderError(f"响应不是有效的流式数据（可能是代理/网关拦截）：{preview}")
+        return "".join(chunks), acc
+
+    last_error: ProviderError | None = None
+    for attempt in range(retries + 1):
+        try:
+            return once()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "ignore")[:300]
+            except Exception:
+                pass
+            raise ProviderError(f"HTTP {exc.code} {exc.reason} {detail}") from exc
+        except ProviderError as exc:
+            last_error = exc
+            if attempt < retries and not chunks:
+                log.debug("流式请求失败（第 %d 次尝试），稍后重试：%s", attempt + 1, exc)
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise
+        except Exception as exc:
+            raise ProviderError(_friendly_error(exc)) from exc
+    raise last_error or ProviderError("流式请求失败")
 
 
 def _tool_calls_from_openai(raw_calls: list) -> list[ToolCall]:

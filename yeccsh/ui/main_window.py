@@ -123,6 +123,7 @@ class MainWindow(QWidget):
 
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._update_wechat_status)
+        self._status_timer.timeout.connect(self._update_telegram_status)
         self._status_timer.start(5000)
 
         self._refresh_projects()
@@ -133,6 +134,7 @@ class MainWindow(QWidget):
         self._maybe_announce_tools()
         # Telegram：验证码输入走界面线程，连接放到后台
         self.telegram.set_prompt_handler(self._handle_telegram_prompt)
+        self._update_telegram_status()
         self._init_telegram_async()
 
         if config.load_error:
@@ -243,7 +245,7 @@ class MainWindow(QWidget):
         v.addWidget(self.topic_info_label)
 
         controls = QHBoxLayout()
-        self.wechat_status_label = QLabel("微信监听：未启动")
+        self.wechat_status_label = QLabel("微信监听未启动")
         self.wechat_status_label.setObjectName("sectionTitle")
         self.wechat_toggle_btn = QPushButton("启动微信监听")
         self.model_label = QLabel("模型：未配置")
@@ -253,6 +255,16 @@ class MainWindow(QWidget):
         controls.addStretch(1)
         controls.addWidget(self.model_label)
         v.addLayout(controls)
+
+        # Telegram 与微信同构：一行状态提示 + 一个开关按钮
+        controls_tg = QHBoxLayout()
+        self.telegram_status_label = QLabel("TG监听未启动")
+        self.telegram_status_label.setObjectName("sectionTitle")
+        self.telegram_toggle_btn = QPushButton("启动 TG 监听")
+        controls_tg.addWidget(self.telegram_status_label)
+        controls_tg.addWidget(self.telegram_toggle_btn)
+        controls_tg.addStretch(1)
+        v.addLayout(controls_tg)
 
         self.hint_label = QLabel("")
         self.hint_label.setObjectName("hint")
@@ -276,6 +288,7 @@ class MainWindow(QWidget):
         self.send_btn.clicked.connect(self._send_chat)
         self.chat_input.returnPressed.connect(self._send_chat)
         self.wechat_toggle_btn.clicked.connect(self._toggle_wechat_listening)
+        self.telegram_toggle_btn.clicked.connect(self._toggle_telegram_listening)
         return w
 
     def set_hint(self, text: str) -> None:
@@ -1380,20 +1393,20 @@ class MainWindow(QWidget):
     def _update_wechat_status(self) -> None:
         self._check_clock_status()
         if self._wechat_detecting:
-            self.wechat_status_label.setText("微信监听：检测中…")
+            self.wechat_status_label.setText("微信监听检测中…")
             self.wechat_toggle_btn.setEnabled(False)
             self.wechat_toggle_btn.setText("启动微信监听")
             return
         st = self.wechat.status()
         if not st.get("installed"):
-            self.wechat_status_label.setText("微信监听：未安装 wxauto")
+            self.wechat_status_label.setText("微信监听未安装 wxauto")
             self.wechat_toggle_btn.setEnabled(True)
             self.wechat_toggle_btn.setText("重新检测 wxauto")
             return
         self.wechat_toggle_btn.setEnabled(True)
         if self.wechat.listening:
             if st.get("last_error"):
-                self.wechat_status_label.setText("微信监听：异常")
+                self.wechat_status_label.setText("微信监听异常")
                 if st["last_error"] != self._last_wechat_error:
                     # 只在错误变化时提示一次，避免每 5 秒刷掉别的提示
                     self._last_wechat_error = st["last_error"]
@@ -1402,11 +1415,61 @@ class MainWindow(QWidget):
                 self._last_wechat_error = ""
                 last = (st.get("last_message_at") or "")[11:19]
                 extra = f"（最近消息 {last}）" if last else ""
-                self.wechat_status_label.setText(f"微信监听：运行中{extra}")
+                self.wechat_status_label.setText(f"微信监听运行中{extra}")
             self.wechat_toggle_btn.setText("停止微信监听")
         else:
-            self.wechat_status_label.setText("微信监听：未启动")
+            self.wechat_status_label.setText("微信监听未启动")
             self.wechat_toggle_btn.setText("启动微信监听")
+
+    def _update_telegram_status(self) -> None:
+        """Telegram 那一行的状态提示：随监听状态动态变化。"""
+        status = self.telegram.status()
+        label = self.telegram_status_label
+        btn = self.telegram_toggle_btn
+        if not status["installed"]:
+            label.setText("TG监听未安装 telethon")
+            btn.setText("启动 TG 监听")
+            btn.setEnabled(True)
+            return
+        if status.get("last_error"):
+            label.setText("TG监听异常")
+        elif self.telegram.listening():
+            last = (status.get("last_message_at") or "")[11:19]
+            label.setText(f"TG监听运行中{('（最近消息 ' + last + '）') if last else ''}")
+        elif not status["authorized"]:
+            label.setText("TG监听未登录")
+        else:
+            label.setText("TG监听未启动")
+        btn.setText("停止 TG 监听" if self.telegram.listening() else "启动 TG 监听")
+        btn.setEnabled(True)
+
+    def _toggle_telegram_listening(self) -> None:
+        """主界面那一行按钮：启动 / 停止 Telegram 监听。"""
+        if self.telegram.listening():
+            self.telegram.stop()
+            self.config.update_section("telegram", enabled=False)
+            self.config.save()
+            self.set_hint("已停止 Telegram 监听。")
+            self._update_telegram_status()
+            return
+        if not self.telegram.installed():
+            QMessageBox.information(self, "未安装 telethon",
+                                    "请先执行：pip install telethon pysocks")
+            return
+        if not self.telegram.configured():
+            QMessageBox.information(
+                self, "尚未配置 Telegram",
+                "请先在 设置 → Telegram 里填写 api_id / api_hash / 手机号，"
+                "并点「登录 Telegram」。"
+            )
+            return
+        if not (self.telegram.authorized() or self.telegram.has_session()):
+            QMessageBox.information(self, "尚未登录 Telegram",
+                                    "请先在 设置 → Telegram 里点「登录 Telegram」。")
+            return
+        ok, note = self.start_telegram_sync()
+        self.set_hint(note if ok else f"Telegram 监听启动失败：{note}")
+        self._update_telegram_status()
 
     def _on_wechat_event(self, msg: dict) -> None:
         direction = msg.get("direction", "in")
