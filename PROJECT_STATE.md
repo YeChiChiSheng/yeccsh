@@ -9,12 +9,13 @@
 
 ## 架构
 - 入口：`app.py`（单实例 → 读配置 → 定位存储根 → 初始化日志 → 主题 → 服务与窗口）
-- UI：`yeccsh/ui/`（`main_window.py`、`settings_dialog.py`、`analysis_page.py`、`theme.py`）
+- UI：`yeccsh/ui/`（`main_window.py`、`settings_dialog.py`、`analysis_page.py`、`telegram_page.py`、`theme.py`）
 - 服务：`yeccsh/services/`
   - `messages.py` 话题消息落盘（按会话惰性缓存）
   - `knowledge.py` 知识库清单 + 索引 + 检索（中文 2-gram）
   - `extract.py` PDF/Word/Excel/PPT/文本正文抽取
   - `analyzer.py` 本地消息分析（只用本机/局域网模型，硬性拒绝云端）
+  - `telegram.py` Telegram 消息同步（官方 MTProto 协议，走 Telethon；含 DPAPI 凭据存储）
   - `tools.py` Agent 工具执行层（路径沙箱、开关、跨线程确认）
   - `clock.py` 时间校准（时间基准 / 启动核对 / 系统时钟校正）
   - `models.py` Ollama / OpenAI 兼容 API（流式 + tool_calls 解析）
@@ -22,7 +23,7 @@
   - `summarize.py` 日报周报月报、`activity.py` 活动日志与按月归档
   - `wechat.py` 微信监听与文件入库、`fonts.py` 系统字体枚举
 - 基础设施：`yeccsh/paths.py`、`config.py`、`logging_setup.py`
-- 测试：`tests/`（338 个用例，`pytest.ini` 配置 `pythonpath=.`）
+- 测试：`tests/`（381 个用例，`pytest.ini` 配置 `pythonpath=.`）
 
 ## 数据位置
 - 配置 / 知识库 / 消息 / 备份：`%APPDATA%\yeccsh`
@@ -30,6 +31,8 @@
   - 活动日志：`data\activity.jsonl`（超 8 MB 按月归档到 `data\archive`，归档去重幂等）
   - 知识库原件：`data\knowledge`；抽取正文：`data\knowledge_text\<doc_id>.txt`
   - 本地分析结果：`data\analysis\*.md`
+- Telegram 登录凭据：`%APPDATA%\yeccsh\telegram.session.enc`（DPAPI 加密，**刻意放在 data/ 之外**，
+  因此不会被备份或导出）
 - 日志 / 图片：默认 `D:\yeccsh`，可在 设置 → 数据设置 修改；不可写自动回退 `%APPDATA%\yeccsh\storage`
 - 日志文件：`<存储根>\logs\yeccsh.log`（RotatingFileHandler 5 MB × 5）
 

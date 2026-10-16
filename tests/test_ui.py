@@ -1071,3 +1071,89 @@ def test_clock_notice_waits_for_calibration(window, monkeypatch):
     window._check_clock_status()
     assert getattr(window, "_clock_checked", False) is False
     assert window.hint_label.text() == "别的提示"
+
+
+# ---------------- Telegram 接线（不联网） ----------------
+
+def test_telegram_page_is_registered(window, config, services, scheduler, qapp):
+    from yeccsh.ui.settings_dialog import SettingsDialog
+    from yeccsh.ui.telegram_page import TelegramPage
+
+    dlg = SettingsDialog(config, services["backup"], qapp, window, page="telegram",
+                         wechat=services["wechat"], knowledge=services["knowledge"],
+                         scheduler=scheduler, messages=services["messages"],
+                         current_project="默认项目", telegram=services["telegram"],
+                         telegram_listen=window.start_telegram_sync)
+    keys = [k for k, _ in SettingsDialog.PAGES]
+    assert "telegram" in keys
+    assert isinstance(dlg.stack.widget(keys.index("telegram")), TelegramPage)
+
+
+def test_telegram_message_lands_in_classified_topic(window, config, services):
+    """Telegram 消息复用同一条管线：归类 → 建话题 → 落盘。"""
+    window._on_telegram_event({
+        "sender": "客户-张三", "chat": "客户-项目群", "content": "合同发你了",
+        "type": "text", "direction": "in", "ts": "2026-10-17T09:30:00",
+    })
+    sid = next((s["id"] for s in config.get_sessions("work")
+                if s.get("contact") == "客户-项目群"), None)
+    assert sid, "Telegram 会话名应按项目关键词归入「工作」"
+    record = services["messages"].load(sid)[0]
+    assert record["content"] == "合同发你了"
+    assert record["ts"] == "2026-10-17T09:30:00", "应使用 Telegram 的时间戳"
+    assert record["direction"] == "in"
+
+
+def test_telegram_message_without_keyword_goes_to_default(window, config, services):
+    window._on_telegram_event({"sender": "老王", "chat": "闲聊群", "content": "在吗"})
+    sid = next((s["id"] for s in config.get_sessions("default")
+                if s.get("contact") == "闲聊群"), None)
+    assert sid, "没有关键词命中的会话归入默认项目"
+
+
+def test_telegram_outgoing_message_is_marked(window, config, services):
+    window._on_telegram_event({"sender": "我", "chat": "项目群", "content": "收到",
+                               "direction": "out"})
+    sid = next(s["id"] for s in config.get_sessions() if s.get("contact") == "项目群")
+    assert services["messages"].load(sid)[0]["direction"] == "out"
+
+
+def test_telegram_init_result_is_surfaced(window, config):
+    config.update_section("telegram", enabled=True)
+    window.set_hint("")
+    window._on_telegram_event({"_control": "init", "ok": False, "note": "需要登录"})
+    assert "Telegram 未连接" in window.hint_label.text()
+    assert "需要登录" in window.hint_label.text()
+
+
+def test_telegram_prompt_answers_and_cancels(window, monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    from yeccsh.services.telegram import PromptRequest
+
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: (" 12345 ", True))
+    request = PromptRequest("code", "验证码？")
+    window._prompt_telegram(request)
+    assert request.value == "12345"
+
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("", False))
+    cancelled = PromptRequest("password", "密码？")
+    window._prompt_telegram(cancelled)
+    assert cancelled.cancelled is True
+
+
+def test_start_telegram_sync_reports_missing_config(window):
+    ok, note = window.start_telegram_sync()
+    assert ok is False
+    assert "api_id" in note or "telethon" in note
+
+
+def test_telegram_privacy_switch_applies(window, config, services):
+    from yeccsh.services import activity
+
+    config.update_section("privacy", log_message_content=False)
+    window._on_telegram_event({"sender": "老王", "chat": "闲聊群",
+                               "content": "绝密内容不该进日志"})
+    texts = [e.get("content", "") for e in activity.read_activities()]
+    assert not any("绝密内容不该进日志" in t for t in texts)
+    config.update_section("privacy", log_message_content=True)

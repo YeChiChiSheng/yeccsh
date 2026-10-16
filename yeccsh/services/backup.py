@@ -95,13 +95,17 @@ class BackupService:
         return target
 
     def _redacted_config(self) -> str:
-        """导出配置并打码敏感字段（API Key 不写进备份文件）。"""
+        """导出配置并打码敏感字段（API Key / Telegram api_hash 不写进备份文件）。"""
         data = json.loads(json.dumps(self.config.data))
         redacted = False
         for provider in data.get("providers") or []:
             if provider.get("api_key"):
                 provider["api_key"] = SECRET_PLACEHOLDER
                 redacted = True
+        telegram = data.get("telegram")
+        if isinstance(telegram, dict) and telegram.get("api_hash"):
+            telegram["api_hash"] = SECRET_PLACEHOLDER
+            redacted = True
         data["_redacted"] = redacted
         return json.dumps(data, ensure_ascii=False, indent=2)
 

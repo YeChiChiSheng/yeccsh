@@ -11,3 +11,7 @@ python-pptx==1.0.2
 # 微信接入（可选，二选一，见 requirements-wechat.txt）
 #   pip install wxauto4      免费版
 #   pip install wxautox4     Plus 版（需激活码）
+
+# Telegram 接入（可选）：走官方 MTProto 协议，需要 api_id/api_hash
+telethon==1.45.0
+PySocks==1.7.1

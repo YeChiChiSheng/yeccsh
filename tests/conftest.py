@@ -49,6 +49,7 @@ def services(config):
     from yeccsh.services.backup import BackupService
     from yeccsh.services.knowledge import KnowledgeService
     from yeccsh.services.messages import MessageStore
+    from yeccsh.services.telegram import TelegramService
     from yeccsh.services.wechat import WeChatService
 
     return {
@@ -56,6 +57,7 @@ def services(config):
         "knowledge": KnowledgeService(config),
         "messages": MessageStore(),
         "wechat": WeChatService(config),
+        "telegram": TelegramService(config),
     }
 
 

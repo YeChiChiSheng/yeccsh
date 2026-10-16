@@ -298,3 +298,30 @@ def test_restore_replaces_atomically(config, backup):
     backup.restore(archive)
     reopened = MessageStore()
     assert [r["content"] for r in reopened.load("s1")] == ["恢复前"]
+
+
+def test_backup_redacts_telegram_api_hash(config, backup):
+    """Telegram 的 api_hash 属于敏感凭据，不能进备份文件。"""
+    config.update_section("telegram", api_id="123456", api_hash="my-secret-hash",
+                          phone="+8613800000000")
+    config.save()
+    archive = backup.backup_today("tg")
+    with zipfile.ZipFile(archive) as zf:
+        payload = json.loads(zf.read("config.json"))
+    assert payload["telegram"]["api_hash"] == SECRET_PLACEHOLDER
+    assert "my-secret-hash" not in json.dumps(payload)
+    assert payload["telegram"]["api_id"] == "123456", "api_id 不是密钥，保留便于识别"
+
+
+def test_telegram_session_file_is_not_backed_up(config, backup):
+    """登录凭据放在 data/ 之外，因此不会被备份打包。"""
+    from yeccsh.services.telegram import TelegramService
+
+    service = TelegramService(config)
+    service._save_session("super-secret-session")
+    archive = backup.backup_today("tg-session")
+    with zipfile.ZipFile(archive) as zf:
+        names = zf.namelist()
+        blob = b"".join(zf.read(n) for n in names if not n.endswith("/"))
+    assert not any("telegram.session" in n for n in names)
+    assert b"super-secret-session" not in blob

@@ -56,6 +56,7 @@ class MainWindow(QWidget):
     _chat_reply = Signal(str)
     _chat_delta = Signal(str)
     _wechat_event = Signal(dict)
+    _telegram_event = Signal(dict)
     _wechat_detected = Signal(bool)
     _tool_event = Signal(dict)
     _confirm_request = Signal(object)
@@ -69,6 +70,7 @@ class MainWindow(QWidget):
         self.wechat: WeChatService = services["wechat"]
         self.knowledge: KnowledgeService = services["knowledge"]
         self.messages: MessageStore = services["messages"]
+        self.telegram = services["telegram"]
         self.scheduler = scheduler
 
         self._chat_busy = False
@@ -94,6 +96,7 @@ class MainWindow(QWidget):
         self._chat_reply.connect(self._append_reply)
         self._chat_delta.connect(self._on_chat_delta)
         self._wechat_event.connect(self._on_wechat_event)
+        self._telegram_event.connect(self._on_telegram_event)
         self._wechat_detected.connect(self._on_wechat_detected)
         self._tool_event.connect(self._on_tool_event)
         self._confirm_request.connect(self._handle_confirm)
@@ -128,6 +131,9 @@ class MainWindow(QWidget):
         self._init_wechat_async()
         self._update_wechat_status()
         self._maybe_announce_tools()
+        # Telegram：验证码输入走界面线程，连接放到后台
+        self.telegram.set_prompt_handler(self._handle_telegram_prompt)
+        self._init_telegram_async()
 
         if config.load_error:
             self.set_hint(f"配置已重置：{config.load_error}")
@@ -1134,6 +1140,97 @@ class MainWindow(QWidget):
         self.config.update_section("tools", notice_shown=True)
         self.config.save()
 
+    # ---------- Telegram（走官方协议，不依赖客户端窗口） ------------------
+    def _init_telegram_async(self) -> None:
+        """启动时若已启用就在后台连接；凭据/网络问题只提示，不阻塞启动。"""
+        if not (self.telegram.enabled() and self.telegram.configured()):
+            return
+        self.set_hint("正在连接 Telegram…")
+        threading.Thread(target=self._telegram_init_worker, name="tg-init",
+                         daemon=True).start()
+
+    def _telegram_init_worker(self) -> None:
+        result = self.telegram.check_login()
+        payload = {"_control": "init"}
+        payload.update(result)
+        self._telegram_event.emit(payload)
+
+    def start_telegram_sync(self) -> tuple[bool, str]:
+        """供设置页调用：立刻开始监听并接入消息管线。"""
+        if self.telegram.listening():
+            return True, "已经在监听中"
+        try:
+            self.telegram.start_listening(self._telegram_event.emit)
+        except Exception as exc:
+            log.warning("启动 Telegram 监听失败：%s", exc)
+            return False, str(exc)
+        self.config.update_section("telegram", enabled=True)
+        self.config.save()
+        self.set_hint("Telegram 监听已启动，新消息会进入对应话题。")
+        return True, "已开始监听，新消息会自动进入对应话题。"
+
+    def _handle_telegram_prompt(self, request) -> None:
+        """从 asyncio 线程被调用：把「要验证码」的请求转到界面线程。"""
+        self._telegram_event.emit({"_control": "prompt", "request": request})
+
+    def _prompt_telegram(self, request) -> None:
+        """界面线程：弹输入框收集验证码 / 两步验证密码。"""
+        if request is None or request.settled:
+            return
+        is_password = request.kind == "password"
+        title = "Telegram 两步验证" if is_password else "Telegram 登录验证码"
+        mode = QLineEdit.Password if is_password else QLineEdit.Normal
+        text, ok = QInputDialog.getText(self, title, request.message, mode)
+        if ok and text.strip():
+            request.answer(text.strip())
+        else:
+            request.cancel()
+
+    def _on_telegram_event(self, msg: dict) -> None:
+        control = msg.get("_control")
+        if control == "prompt":
+            self._prompt_telegram(msg.get("request"))
+            return
+        if control == "init":
+            if msg.get("ok"):
+                self.set_hint(f"Telegram 已连接：{msg.get('user') or ''}")
+                ok, note = self.start_telegram_sync()
+                if not ok:
+                    self.set_hint(f"Telegram 已连接，但监听未启动：{note}")
+            elif self.config.section("telegram").get("enabled"):
+                note = msg.get("note") or "需要登录"
+                self.set_hint(f"Telegram 未连接：{note}（可在 设置 → Telegram 里登录）")
+            return
+
+        contact = msg.get("chat") or msg.get("sender") or "Telegram"
+        content = msg.get("content") or ""
+        project_id = self._project_for_contact(contact)
+        sid = self._ensure_contact_topic(contact, project_id)
+        self._store_and_show(sid, {
+            "direction": msg.get("direction", "in"),
+            "sender": msg.get("sender") or contact,
+            "content": content,
+            "type": msg.get("type") or "text",
+            "img": msg.get("img"),
+            "chat": msg.get("chat"),
+            "ts": msg.get("ts"),
+        })
+        self._reload_topics()
+        label = f"我 → {contact}" if msg.get("direction") == "out" else contact
+        if project_id != self._current_project_id:
+            self.set_hint(
+                f"Telegram 新消息：{label}（已归入项目「{self._project_name(project_id)}」）"
+            )
+        self._log_external("telegram", project_id, label, content)
+
+    def _log_external(self, source: str, project_id: str, label: str, content: str) -> None:
+        """把外部消息摘要写进活动日志（受隐私开关控制）。"""
+        if self.config.log_message_content():
+            activity.log_activity(project_id, source, f"{label}: {content}")
+        else:
+            activity.log_activity(project_id, source,
+                                  f"{label}:（正文未记录，共 {len(content)} 字）")
+
     # ---------- 微信监听 --------------------------------------------------
     def _init_wechat_async(self) -> None:
         """wxauto 的导入会初始化 UIA，可能耗时很久甚至卡住，所以一律放后台线程。"""
@@ -1323,7 +1420,7 @@ class MainWindow(QWidget):
         else:
             contact = msg.get("sender") or chat or "微信"
 
-        project_id = self.wechat.project_for_contact(contact)
+        project_id = self._project_for_contact(contact)
         sid = self._ensure_contact_topic(contact, project_id)
         self._store_and_show(sid, {
             "direction": direction, "sender": contact, "content": content,
@@ -1336,14 +1433,25 @@ class MainWindow(QWidget):
             self.set_hint(
                 f"新消息：{label}（已归入项目「{self._project_name(project_id)}」）"
             )
-        self._log_wechat(project_id, label, content)
+        self._log_external("wechat", project_id, label, content)
+
+    def _project_for_contact(self, contact: str) -> str:
+        """按项目关键词把联系人/会话名归类到项目（微信、Telegram 共用）。
+
+        与 WeChatService.project_for_contact 同一套规则：项目关键词（没设置时用项目名）
+        命中联系人名就归入该项目，都不命中则归入 default。
+        """
+        if not contact:
+            return "default"
+        for project in self.config.get_projects() or []:
+            keywords = project.get("keywords") or [project.get("name", "")]
+            if any(k and k in contact for k in keywords):
+                return project.get("id") or "default"
+        return "default"
 
     def _log_wechat(self, project_id: str, label: str, content: str) -> None:
-        if self.config.log_message_content():
-            activity.log_activity(project_id, "wechat", f"{label}: {content}")
-        else:
-            activity.log_activity(project_id, "wechat",
-                                  f"{label}:（正文未记录，共 {len(content)} 字）")
+        """兼容入口：等价于 _log_external("wechat", ...)。"""
+        self._log_external("wechat", project_id, label, content)
 
     # ---------- 时钟 ------------------------------------------------------
     def _update_clock(self) -> None:
@@ -1357,6 +1465,7 @@ class MainWindow(QWidget):
             scheduler=self.scheduler, messages=self.messages,
             current_project=self._project_name(self._current_project_id),
             wechat_switch=self.apply_wechat_skill,
+            telegram=self.telegram, telegram_listen=self.start_telegram_sync,
         )
         dlg.exec()
         # 设置里可能恢复了备份、改了技能或删了模型：整体刷新一次

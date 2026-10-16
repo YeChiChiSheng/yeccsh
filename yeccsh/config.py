@@ -78,6 +78,15 @@ DEFAULTS: dict[str, Any] = {
         "max_messages": 200,       # 单次分析最多喂多少条消息
         "max_chars": 12000,        # 提示词字符上限
     },
+    "telegram": {
+        "enabled": False,
+        "api_id": "",              # my.telegram.org 申请
+        "api_hash": "",
+        "phone": "",               # 首次登录用（+86…）
+        "proxy": "",               # 例如 socks5://127.0.0.1:7897
+        "sync_history": True,      # 启动监听时补同步最近历史
+        "history_limit": 100,
+    },
     "providers": [],           # 大模型接入配置
     "skills": [
         {"id": "daily_log", "name": "每日工作日志", "enabled": True},

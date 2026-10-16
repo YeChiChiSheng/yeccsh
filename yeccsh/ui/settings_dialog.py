@@ -40,6 +40,7 @@ from ..services import models as model_service
 from ..services.backup import BackupService, describe_error
 from ..services.models import ProviderError
 from .analysis_page import LocalAnalysisPage
+from .telegram_page import TelegramPage
 from . import theme
 
 log = logging.getLogger(__name__)
@@ -956,6 +957,7 @@ class SettingsDialog(QDialog):
         ("data", "数据设置"),
         ("models", "模型设置"),
         ("analysis", "本地分析"),
+        ("telegram", "Telegram"),
         ("tools", "Agent 工具"),
         ("skills", "技能"),
         ("status", "工作台"),
@@ -964,7 +966,7 @@ class SettingsDialog(QDialog):
     def __init__(self, config: Config, backup: BackupService, app: QApplication,
                  parent=None, page: str = "display", wechat=None, knowledge=None,
                  scheduler=None, messages=None, current_project: str = "",
-                 wechat_switch=None):
+                 wechat_switch=None, telegram=None, telegram_listen=None):
         super().__init__(parent)
         self.config = config
         self._knowledge = knowledge
@@ -984,6 +986,7 @@ class SettingsDialog(QDialog):
             "backup": backup, "app": app, "wechat": wechat, "knowledge": knowledge,
             "scheduler": scheduler, "messages": messages,
             "current_project": current_project, "wechat_switch": wechat_switch,
+            "telegram": telegram, "telegram_listen": telegram_listen,
         }
         for key, label in self.PAGES:
             self.nav.addItem(label)
@@ -1013,6 +1016,13 @@ class SettingsDialog(QDialog):
             return ModelsPage(self.config)
         if key == "analysis":
             return LocalAnalysisPage(self.config, ctx["messages"])
+        if key == "telegram":
+            service = ctx.get("telegram")
+            if service is None:
+                return QLabel("Telegram 服务不可用（请从主界面打开设置）")
+            page = TelegramPage(self.config, service)
+            page.set_listen_action(ctx.get("telegram_listen"))
+            return page
         if key == "tools":
             return ToolsPage(self.config)
         if key == "skills":

@@ -17,6 +17,7 @@ from yeccsh.services.clock import clock
 from yeccsh.services.knowledge import KnowledgeService
 from yeccsh.services.messages import MessageStore
 from yeccsh.services.scheduler import TaskScheduler
+from yeccsh.services.telegram import TelegramService
 from yeccsh.services.wechat import WeChatService
 from yeccsh.ui.main_window import MainWindow
 from yeccsh.ui.theme import apply_theme
@@ -88,6 +89,7 @@ def main() -> int:
         "wechat": WeChatService(config),
         "knowledge": KnowledgeService(config),
         "messages": MessageStore(),
+        "telegram": TelegramService(config),
     }
     services["wechat"].set_knowledge(services["knowledge"])
     scheduler = TaskScheduler(config)
