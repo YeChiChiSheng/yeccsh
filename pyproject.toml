@@ -40,6 +40,12 @@ dev = [
     "ruff>=0.6",
 ]
 
+[project.urls]
+Homepage = "https://github.com/YeChiChiSheng/yeccsh"
+Repository = "https://github.com/YeChiChiSheng/yeccsh"
+Issues = "https://github.com/YeChiChiSheng/yeccsh/issues"
+Changelog = "https://github.com/YeChiChiSheng/yeccsh/blob/main/CHANGELOG.md"
+
 [project.scripts]
 yeccsh = "app:main"
 

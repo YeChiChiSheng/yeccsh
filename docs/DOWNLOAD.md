@@ -6,9 +6,7 @@
 - **绿色版**：`yeccsh-portable-<版本>.zip`（解压即用）
 - 校验和：同目录的 `SHA256SUMS.txt`
 
-Releases: https://github.com/OWNER/yeccsh/releases/latest
-
-> 把上面的 `OWNER` 换成实际 GitHub 用户名/组织名。
+Releases: https://github.com/YeChiChiSheng/yeccsh/releases/latest
 
 Windows 发行包由 **SignPath Foundation** 提供免费代码签名
 （Windows builds are code-signed by the SignPath Foundation；申请审核中，通过后生效）。

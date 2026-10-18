@@ -338,6 +338,8 @@ def test_display_page_shows_error_and_reenables_button(display_page):
 
 def test_display_page_empty_repo_shows_hint(display_page):
     page = display_page
+    page.repo_edit.clear()                      # 默认仓库已预填，这里显式清空测空仓库提示
+    page.repo_edit.editingFinished.emit()
     page._update_checker.result = {"available": False, "current": "0.1.0", "latest": "",
                                    "url": "", "error": EMPTY_REPO_ERROR}
     page.check_btn.click()

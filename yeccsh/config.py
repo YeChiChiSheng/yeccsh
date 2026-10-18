@@ -112,7 +112,7 @@ DEFAULTS: dict[str, Any] = {
         "wxauto_notice_shown": False,
     },
     "update": {
-        "repo": "",           # GitHub 仓库，如 owner/yeccsh；空 = 不检查
+        "repo": "YeChiChiSheng/yeccsh",   # GitHub 仓库；空 = 不检查
         "check_on_start": False,  # 启动时检查（默认关，避免无谓联网）
     },
 }
