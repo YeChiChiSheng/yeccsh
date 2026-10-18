@@ -107,7 +107,10 @@ def test_set_mode_normalizes_unknown_values():
 
 def test_today_uses_offset_only_in_network_mode():
     c = Clock()
-    today = datetime.now().date()
+    # 固定「现在」为中午：否则 23:00 之后跑 +25 小时会跨过两个午夜，断言必然失败
+    base = datetime(2026, 1, 1, 12, 0, 0)
+    c._now = lambda: base
+    today = base.date()
     c.set_offset(25 * 3600)
     assert c.today() == today, "跟随系统时间时「今天」就是系统的今天"
     c.set_mode(SOURCE_NETWORK)
@@ -238,7 +241,7 @@ def _network_clock(offset: float) -> Clock:
     return c
 
 
-def test_activity_log_uses_calibrated_clock(monkeypatch):
+def test_activity_log_uses_calibrated_clock(data_home, monkeypatch):
     """网络基准下，活动日志的时间戳必须来自校准后的时钟。"""
     import yeccsh.services.activity as activity_module
 
@@ -251,7 +254,7 @@ def test_activity_log_uses_calibrated_clock(monkeypatch):
     assert 3500 < delta < 3700, f"时间戳应为校准后的时间，实际偏差 {delta:.0f} 秒"
 
 
-def test_activity_log_follows_system_in_default_mode(monkeypatch):
+def test_activity_log_follows_system_in_default_mode(data_home, monkeypatch):
     """默认（跟随系统）模式下，时间戳就是系统时间。"""
     import yeccsh.services.activity as activity_module
 

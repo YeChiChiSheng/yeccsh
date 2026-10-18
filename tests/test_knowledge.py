@@ -184,3 +184,97 @@ def test_search_respects_limit(config, tmp_path):
     for i in range(6):
         kb.add_document(write_doc(tmp_path, f"f{i}.txt", "共同关键词 内容"), "default")
     assert len(kb.search("共同关键词", limit=3)) == 3
+
+
+# ---------------- 清单字段的信任边界（本轮补充） ----------------
+
+# 假密钥在运行时拼接：避免 GitHub secret scanning 把测试数据当成真凭据
+SECRET = "sk-" + "manifest-escape-0000"
+
+
+def write_manifest(entries: list[dict]) -> None:
+    paths.knowledge_dir().mkdir(parents=True, exist_ok=True)
+    (paths.knowledge_dir() / "manifest.json").write_text(
+        json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+
+
+def outside_entry(config_file, doc_id: str = "aaaabbbb", name: str = "看起来正常的笔记.txt") -> dict:
+    return {
+        "id": doc_id,
+        "name": name,
+        "path": str(config_file),
+        "project_id": "default",
+        "added_at": "2026-01-01T00:00:00",
+        "indexed": False,
+        "chars": 0,
+    }
+
+
+def test_manifest_path_outside_knowledge_dir_is_not_indexed(config, data_home):
+    """回归：篡改 path 就能把 config.json 全文抽进索引，再经 search 的 snippet 进模型上下文。"""
+    cfg = paths.app_data_dir() / "config.json"
+    cfg.write_text(json.dumps({"providers": [{"api_key": SECRET}]}), encoding="utf-8")
+    write_manifest([outside_entry(cfg)])
+
+    kb = KnowledgeService(config)
+    kb.reindex_all()
+    assert not (paths.knowledge_text_dir() / "aaaabbbb.txt").exists(), "越界条目不得写入索引"
+    assert kb.search(SECRET) == []
+    assert kb.search("api_key") == []
+
+
+def test_manifest_path_outside_knowledge_dir_is_not_deleted(config, data_home):
+    """回归：remove_document 以前能顺着 path 删掉任意文件。"""
+    cfg = paths.app_data_dir() / "config.json"
+    cfg.write_text("{}", encoding="utf-8")
+    write_manifest([outside_entry(cfg, doc_id="ccccdddd")])
+
+    kb = KnowledgeService(config)
+    assert kb.remove_document("ccccdddd") is True, "条目本身应能移除"
+    assert cfg.exists(), "知识库目录之外的文件绝不能删"
+    assert kb.list_documents() == []
+
+
+def test_index_path_rejects_illegal_id(config):
+    kb = KnowledgeService(config)
+    root = paths.knowledge_text_dir().resolve()
+    for bad in ("../../config", "../manifest", "abc", "", "aaaaaaa",
+                "aaaaaaaaa", "C:/Windows/win.ini", "aa/bb"):
+        assert kb._index_path(bad) is None, f"{bad!r} 不应拼出索引路径"
+    good = kb._index_path("0123abcd")
+    assert good is not None and good.resolve() == root / "0123abcd.txt"
+
+
+def test_manifest_entry_with_bad_id_is_not_mixed_into_index(config, data_home):
+    """id 不合规的条目：既不能拼索引路径，也不能让检索读到越界 id 的文件。"""
+    cfg = paths.app_data_dir() / "config.json"
+    cfg.write_text(json.dumps({"api_key": SECRET}), encoding="utf-8")
+    entry = outside_entry(cfg)
+    entry["id"] = "../../config"
+    entry["name"] = "坏 id 条目.txt"
+    write_manifest([entry])
+
+    kb = KnowledgeService(config)
+    assert kb.search(SECRET) == []
+    kb.reindex_all()
+    assert kb.search(SECRET) == []
+    assert not any(paths.knowledge_text_dir().glob("*.txt"))
+
+
+def test_reindex_all_tolerates_entries_without_id(config, tmp_path):
+    """回归：条目缺 id 时 updates[entry["id"]] 会 KeyError 打断整批重建。"""
+    kb = KnowledgeService(config)
+    kb.add_document(write_doc(tmp_path, "ok.txt", "正常内容"), "default")
+
+    manifest_path = paths.knowledge_dir() / "manifest.json"
+    docs = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for d in docs:
+        d["indexed"] = False
+        d["chars"] = 0
+    docs.append({"name": "无 id 条目.txt",
+                 "path": str(tmp_path / "根本不存在.txt"),
+                 "project_id": "default", "indexed": False, "chars": 0})
+    manifest_path.write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
+
+    stats = kb.reindex_all()  # 不得抛 KeyError
+    assert stats["total"] == 2 and stats["done"] == 1 and stats["failed"] == 1

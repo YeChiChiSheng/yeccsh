@@ -8,9 +8,10 @@ from __future__ import annotations
 import logging
 import threading
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QFormLayout,
     QGroupBox,
@@ -36,12 +37,16 @@ class TelegramPage(QWidget):
     _prompt_request = Signal(object)
     _login_done = Signal(dict)
     _dialogs_done = Signal(dict)
+    _logout_done = Signal(dict)
+    _stop_done = Signal()
 
     def __init__(self, config: Config, service):
         super().__init__()
         self.config = config
         self.service = service
         self._busy = False
+        # 由主窗口注入的「启动监听」动作；单独构造该页时没有，按未注入处理
+        self._on_listen_action = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -119,6 +124,8 @@ class TelegramPage(QWidget):
         self._prompt_request.connect(self._on_prompt)
         self._login_done.connect(self._on_login_done)
         self._dialogs_done.connect(self._on_dialogs_done)
+        self._logout_done.connect(self._on_logout_done)
+        self._stop_done.connect(self._on_stop_done)
 
         self.load()
 
@@ -144,7 +151,7 @@ class TelegramPage(QWidget):
         if status.get("last_message_at"):
             text += f"　·　最近消息 {status['last_message_at'].replace('T', ' ')}"
         if not status["installed"]:
-            text += "　·　安装命令：pip install telethon pysocks"
+            text += "　·　安装命令：pip install telethon python-socks"
         self.status_label.setText(text)
         busy = self._busy
         self.login_btn.setEnabled(not busy)
@@ -192,11 +199,14 @@ class TelegramPage(QWidget):
         self._refresh_status()
         self.set_status_hint("正在连接 Telegram…如需验证码会弹窗提示。")
         QGuiApplication.setOverrideCursor(Qt.WaitCursor)
-        threading.Thread(target=self._login_worker, name="tg-login", daemon=True).start()
+        # Qt 控件只能在界面线程读：手机号先取好，再交给后台线程
+        phone = self.phone_edit.text().strip()
+        threading.Thread(target=self._login_worker, args=(phone,),
+                         name="tg-login", daemon=True).start()
 
-    def _login_worker(self) -> None:
+    def _login_worker(self, phone: str) -> None:
         try:
-            result = self.service.login(self.phone_edit.text().strip())
+            result = self.service.login(phone)
             self._login_done.emit({"ok": True, "note": result.get("note") or "登录成功",
                                    "user": result.get("user") or ""})
         except TelegramError as exc:
@@ -221,25 +231,71 @@ class TelegramPage(QWidget):
             QMessageBox.warning(self, "登录失败", error)
 
     def _do_logout(self) -> None:
+        if self._busy:
+            return
         confirm = QMessageBox.question(
             self, "退出登录",
             "这会删除本地保存的 Telegram 登录凭据（不会影响你的账号）。\n是否继续？"
         )
         if confirm != QMessageBox.Yes:
             return
-        if self.service.listening():
-            self.service.stop()
-        self.service.forget_session()
-        self._update(enabled=False)
-        self.enabled_cb.setChecked(False)
+        # 断连最长 15 秒、吊销凭据最长约 13 秒：全都放到后台线程，
+        # 否则最坏情况界面会白屏半分钟，用户以为软件挂了
+        self._busy = True
+        self.logout_btn.setEnabled(False)
+        self.listen_btn.setEnabled(False)
+        self.enabled_cb.setEnabled(False)
+        self.set_status_hint("正在退出登录…（会先在后台断开连接并通知服务端）")
+        threading.Thread(target=self._logout_worker, name="tg-logout",
+                         daemon=True).start()
+
+    def _logout_worker(self) -> None:
+        """后台线程：断连 + 删凭据，结果一律回界面线程处理。"""
+        payload: dict = {"ok": True}
+        try:
+            if self.service.listening():
+                self.service.stop()
+            self.service.forget_session()
+        except TelegramError as exc:
+            payload = {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            log.exception("Telegram 退出登录异常")
+            payload = {"ok": False, "error": ""}
+        try:
+            self._logout_done.emit(payload)
+        except RuntimeError:
+            # 设置窗口已经关掉：结果没地方显示，但后台清理已经做完了
+            log.info("设置页已销毁，退出登录结果不再回传")
+
+    def _on_logout_done(self, payload: dict) -> None:
+        self._busy = False
+        self.enabled_cb.setEnabled(True)
         self._refresh_status()
-        self.set_status_hint("已删除本地登录凭据。")
+        if payload.get("ok"):
+            # 凭据已删，顺手关掉自动同步：否则下次启动会对着空凭据反复重连
+            if self.enabled_cb.isChecked():
+                self.enabled_cb.setChecked(False)   # 触发 _on_enabled → 落盘
+            else:
+                self._update(enabled=False)
+            self.set_status_hint("已删除本地登录凭据。")
+            return
+        # 失败也要把控件恢复成可用状态，绝不能永久禁用
+        if payload.get("error"):
+            note = f"退出登录失败：{payload['error']}"
+        else:
+            note = "退出登录失败：出现异常，详情见日志。"
+        self.set_status_hint(f"⚠️ {note}")
+        QMessageBox.warning(self, "退出登录失败", note)
 
     # ---- 监听 ----------------------------------------------------------
     def _toggle_listen(self) -> None:
         if self.service.listening():
-            self.service.stop()
-            self._refresh_status()
+            # stop() 可能等十几秒断连，放到后台线程，界面保持响应
+            self._busy = True
+            self.listen_btn.setEnabled(False)
+            self.set_status_hint("正在停止 Telegram 监听…")
+            threading.Thread(target=self._stop_worker, name="tg-stop",
+                             daemon=True).start()
             return
         if self._on_listen_action is None:
             self.set_status_hint("请从主界面开关 Telegram 同步（或重启软件自动连接）。")
@@ -247,6 +303,22 @@ class TelegramPage(QWidget):
         ok, note = self._on_listen_action()
         self.set_status_hint(note)
         self._refresh_status()
+
+    def _stop_worker(self) -> None:
+        try:
+            self.service.stop()
+        except Exception:
+            log.exception("停止 Telegram 监听时出错")
+        try:
+            self._stop_done.emit()
+        except RuntimeError:
+            log.debug("设置页已销毁，停止监听结果不再回传")
+
+    def _on_stop_done(self) -> None:
+        self._busy = False
+        self.listen_btn.setEnabled(True)
+        self._refresh_status()
+        self.set_status_hint("已停止 Telegram 监听。")
 
     def set_listen_action(self, action) -> None:
         """由主窗口注入：真正启动监听并接入消息管线，返回 (是否成功, 说明)。"""
@@ -293,7 +365,21 @@ class TelegramPage(QWidget):
         title = "Telegram 两步验证" if request.kind == "password" else "Telegram 登录验证码"
         echo = QLineEdit.Password if request.kind == "password" else QLineEdit.Normal
         from PySide6.QtWidgets import QInputDialog
-        text, ok = QInputDialog.getText(self, title, request.message, echo)
+        # 超时后主动关掉输入框，避免后台已超时、界面还挂着
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def close_prompt() -> None:
+            widget = QApplication.activeModalWidget()
+            if widget is not None:
+                widget.reject()
+
+        timer.timeout.connect(close_prompt)
+        timer.start(int(max(1.0, float(request.timeout)) * 1000))
+        try:
+            text, ok = QInputDialog.getText(self, title, request.message, echo)
+        finally:
+            timer.stop()
         if ok and text.strip():
             request.answer(text.strip())
         else:

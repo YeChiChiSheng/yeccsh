@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -74,7 +75,14 @@ def _write(kind: str, title: str, entries: list[dict], projects: list[dict],
     markdown = render_markdown(tree, title, projects)
     out = output_path(kind, stamp)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(markdown, encoding="utf-8")
+    # 原子写：补做与 cron 万一同时触发，也不会互相看到半截文件
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(markdown, encoding="utf-8")
+        os.replace(tmp, out)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
     log.info("已生成 %s：%s（%d 条记录）", kind, out.name, len(entries))
     return out
 

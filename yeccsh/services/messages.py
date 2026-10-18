@@ -45,12 +45,18 @@ class MessageStore:
         record.setdefault("ts", clock.now().isoformat(timespec="seconds"))
         return record
 
-    def _iter_lines(self):
-        """逐行产出 (原始行, 记录或 None)。None 表示该行无法解析或不合法。"""
+    def _iter_lines(self, strict: bool = False):
+        """逐行产出 (原始行, 记录或 None)。None 表示该行无法解析或不合法。
+
+        strict=True 时读取失败会抛出 OSError（而不是静默结束）：清空/删除话题
+        依赖「完整读回再重写」，读失败还继续重写会把整个文件清空。
+        读取用 errors="replace"：文件尾部若有半截多字节字符，不能因此让
+        载入/统计/日报全部抛异常。
+        """
         if not self._path.exists():
             return
         try:
-            with open(self._path, "r", encoding="utf-8") as f:
+            with open(self._path, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     raw = line.strip()
                     if not raw:
@@ -66,6 +72,8 @@ class MessageStore:
                         yield raw, None
         except OSError as exc:
             log.error("读取消息文件失败：%s", exc)
+            if strict:
+                raise
 
     def _iter_records(self):
         for _, record in self._iter_lines():
@@ -95,16 +103,28 @@ class MessageStore:
             self._sessions.popitem(last=False)
 
     def _rewrite_without(self, session_id: str) -> int:
-        """流式重写：跳过指定会话的行，其余（含无法解析的行）原样写回。原子替换。"""
+        """流式重写：跳过指定会话的行，其余（含无法解析的行）原样写回。原子替换。
+
+        读取必须是严格模式：中途读失败时直接抛 OSError，由 clear() 放弃本次
+        重写。否则「读到一半」的临时文件会把 messages.jsonl 整个替换掉。
+        """
         removed = 0
         tmp = self._path.with_name(f"messages.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as out:
-            for raw, record in self._iter_lines():
-                if record is not None and record.get("session_id") == session_id:
-                    removed += 1
-                    continue
-                out.write(raw + "\n")
-        tmp.replace(self._path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as out:
+                for raw, record in self._iter_lines(strict=True):
+                    if record is not None and record.get("session_id") == session_id:
+                        removed += 1
+                        continue
+                    out.write(raw + "\n")
+            tmp.replace(self._path)
+        except Exception:
+            # 失败时删掉半截临时文件，原文件保持不动
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                log.warning("清理消息临时文件失败：%s", tmp)
+            raise
         return removed
 
     # ---- 对外接口 ------------------------------------------------------
@@ -158,14 +178,30 @@ class MessageStore:
                 self._scan()
             return sum((self._counts or {}).values())
 
+    def cached_total_count(self) -> int | None:
+        """已经统计过就返回总数；没统计过返回 None（界面据此决定是否后台扫描）。"""
+        with self._lock:
+            if self._counts is None:
+                return None
+            return sum(self._counts.values())
+
     def clear(self, session_id: str) -> int:
-        """清空某话题的消息，返回删除条数。"""
+        """清空某话题的消息，返回删除条数；读取失败返回 -1（文件保持原样）。"""
         sid = session_id or ""
         with self._lock:
-            removed = self._rewrite_without(sid) if self._path.exists() else 0
+            if self._path.exists():
+                try:
+                    removed = self._rewrite_without(sid)
+                except OSError as exc:
+                    self.last_error = f"读取消息文件失败，已放弃清空：{exc}"
+                    log.error("清空话题 %s 失败，消息文件未改动：%s", sid, exc)
+                    return -1
+            else:
+                removed = 0
             self._sessions.pop(sid, None)
             if self._counts is not None:
                 self._counts[sid] = 0
+            self.last_error = ""
             return removed
 
     def drop(self, session_id: str) -> int:

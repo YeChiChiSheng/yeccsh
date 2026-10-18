@@ -2,12 +2,14 @@
 
 隐私前提（硬性检查，不是提示）：
 - 只接受「本机或局域网」的模型服务（localhost / 127.0.0.1 / 10.x / 172.16-31.x / 192.168.x）；
+  这些必须是 IP 字面量，域名一律拒绝（不做 DNS 解析，避免 10.evil.com 这类绕过）；
 - 云端 provider（如 api.deepseek.com）会被直接拒绝执行 —— 消息内容不会离开本机。
 
 失败不影响主流程：模型不可用、超时或输出无法解析时返回 None，只记日志。
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from dataclasses import dataclass, field
@@ -21,7 +23,11 @@ from .models import build_provider
 
 log = logging.getLogger(__name__)
 
-_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+# 非 IP 字面量里唯一允许的主机名（精确匹配，大小写不敏感）
+_LOCAL_HOSTS = ("localhost",)
+# IPv6 只允许这几类地址。不能用 is_private：Python 把 6to4（2002::/16）
+# 和 Teredo（2001::/32）也算作 private，但它们可以路由到公网。
+_ULA_V6 = ipaddress.ip_network("fc00::/7")
 # 输入给模型的默认上限，避免一次把几个月聊天记录塞进去
 DEFAULT_MAX_MESSAGES = 200
 DEFAULT_MAX_CHARS = 12000
@@ -52,24 +58,42 @@ class LocalModelError(Exception):
     """本地模型不可用或不允许使用。"""
 
 
+def _as_ip(host: str):
+    """把 host 解析成 ipaddress 对象；不是 IP 字面量时返回 None。
+
+    IPv4-mapped IPv6（::ffff:127.0.0.1）先取内嵌的 IPv4，否则会被当成公网 IPv6。
+    """
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped or ip
+
+
 def is_local_address(url: str) -> bool:
-    """地址是否指向本机或局域网。云端域名一律返回 False。"""
-    host = (urlparse(str(url or "")).hostname or "").lower()
+    """地址是否指向本机或局域网。云端域名一律返回 False。
+
+    只认 IP 字面量与 localhost，**不做 DNS 解析**：像 10.evil.com 这种
+    「前缀看起来像内网、实际解析到公网」的域名必须拒绝，否则消息会被带出本机。
+    """
+    try:
+        host = (urlparse(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        # 畸形地址（如 http://[::1].evil.com）按不可信处理
+        return False
     if not host:
         return False
-    if host in _LOCAL_HOSTS:
-        return True
-    if host.startswith("10.") or host.startswith("192.168."):
-        return True
-    if host.startswith("172."):
-        parts = host.split(".")
-        try:
-            return 16 <= int(parts[1]) <= 31
-        except (IndexError, ValueError):
-            return False
-    if host.startswith("169.254."):  # 链路本地（常见于直连设备）
-        return True
-    return False
+    ip = _as_ip(host)
+    if ip is None:
+        # 非 IP 字面量：只有 localhost 算本地（精确匹配，不接受 127.0.0.1.evil.com 之类）
+        return host in _LOCAL_HOSTS
+    if isinstance(ip, ipaddress.IPv6Address):
+        # 只认回环 / 链路本地 / 未指定 / ULA。
+        # 6to4、Teredo、NAT64 等地址 is_private 可能为真，但实际能出公网。
+        return (ip.is_loopback or ip.is_link_local or ip.is_unspecified
+                or ip in _ULA_V6)
+    return (ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified)
 
 
 def pick_local_provider(config) -> dict | None:

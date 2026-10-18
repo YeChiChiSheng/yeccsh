@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -23,8 +24,18 @@ from pathlib import Path
 from .. import paths
 from . import activity
 from .clock import clock
+from .redact import looks_like_secret, redact_secrets
 
 log = logging.getLogger(__name__)
+
+if os.name == "nt":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    _kernel32.GetDriveTypeW.restype = ctypes.c_uint
+    _DRIVE_REMOTE = 4
+else:  # pragma: no cover - 非 Windows 不走盘符检查
+    _kernel32 = None
+    _DRIVE_REMOTE = -1
 
 # 单次读取/写入的字符与字节上限
 MAX_READ_CHARS = 8000
@@ -37,28 +48,37 @@ COMMAND_TIMEOUT = 30
 READ_TOOLS = ("list_dir", "read_file", "search_knowledge", "list_projects", "recent_activity")
 WRITE_TOOLS = ("write_file", "run_command", "send_wechat_message")
 
-# 凭据类文件名：即使在工作目录内也不允许读给模型
+# 凭据类文件名：即使在工作目录内也不允许读给模型。
+# 名单要覆盖常见工具的真实文件名：数据库客户端、密码管理器、云 CLI、浏览器配置……
 _SENSITIVE_NAME = re.compile(
-    r"^(\.env(\..+)?|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|"
+    r"^(\.env(\..+)?|\.envrc|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|"
+    r"\.pgpass|\.my\.cnf|\.vault-token|\.htpasswd|\.authinfo|"
     r"id_rsa|id_dsa|id_ecdsa|id_ed25519|"
-    r"credentials(\.json)?|secrets?(\.json|\.ya?ml|\.toml|\.ini|\.txt)?|"
-    r"login\.data|key[34]\.db|signons\.sqlite|secring\.gpg|Local State|"
-    r".+\.(pem|key|p12|pfx|jks|keystore|ppk|token|secret|kdbx))$",
+    r"credentials?(\.json|\.txt|\.xml|\.ini|\.cfg|\.config|\.ya?ml|\.toml)?|"
+    r"secrets?(\.json|\.ya?ml|\.toml|\.ini|\.txt)?|"
+    r"passwords?(\.txt|\.json|\.csv)?|passwd|"
+    r"login[ .]data|cookies(\.sqlite)?|web[ .]data|key[34]\.db|"
+    r"signons\.sqlite|secring\.gpg|local state|logins\.json|wallet\.dat|"
+    r"application_default_credentials\.json|client[_-]secret.*\.json|"
+    r"service[_-]account.*\.json|.*\.(pem|key|p12|pfx|jks|keystore|ppk|"
+    r"token|secret|kdbx|kdb|ovpn|mobileconfig|tfstate))$",
     re.IGNORECASE,
 )
 
 # 这些目录通常整目录都是凭据
-_SENSITIVE_DIRS = (".aws", ".kube", ".docker", ".ssh", ".gnupg", ".azure")
+_SENSITIVE_DIRS = (".aws", ".kube", ".docker", ".ssh", ".gnupg", ".azure",
+                   ".password-store", ".mozilla", ".thunderbird", ".terraform.d")
 
-# 内容侧兜底：文件名可以随便改，真实密钥的“长相”改不了
-_SECRET_CONTENT = re.compile(
-    r"(sk-[A-Za-z0-9_\-]{16,}"
-    r"|ghp_[A-Za-z0-9]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|\"(api_?key|access_?token|secret_?key)\"\s*:\s*\"[A-Za-z0-9_\-]{16,}\")",
-    re.IGNORECASE,
+# 这些「父目录 + 文件名」组合也整份拒绝（GitHub CLI 的 hosts.yml 等）
+_SENSITIVE_PAIRS = (
+    ("gh", "hosts.yml"), ("gh", "hosts.yaml"),
+    ("gcloud", "credentials.db"),
+    ("gcloud", "access_tokens.db"),
+    ("microsoft", "privacy"),
 )
+
+# 内容侧兜底：文件名可以随便改，真实密钥的“长相”改不了。
+# 具体模式集中在 redact.py，这里只调用统一判定。
 
 _DEFINITIONS: dict[str, dict] = {
     "list_dir": {
@@ -239,6 +259,53 @@ def _looks_binary(sample: bytes) -> bool:
     return bad / len(sample) > 0.02
 
 
+# 纯数字字符串（"8000"）与整数（8000）必须收敛成同一个参数
+_INT_TEXT = re.compile(r"^[+-]?\d+$")
+
+
+def _normalize_value(value, key: str | None, resolve_path):
+    if isinstance(value, dict):
+        return {k: _normalize_value(value[k], k, resolve_path) for k in sorted(value)}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_value(item, None, resolve_path) for item in value]
+    if isinstance(value, str):
+        text = value.strip()
+        if key == "path" and resolve_path is not None:
+            try:
+                return os.path.normcase(str(resolve_path(text)))
+            except Exception:
+                # 越界/数据流等会被 resolve() 拒绝，这里只求「同一写法同一结果」
+                return os.path.normcase(
+                    os.path.abspath(os.path.expanduser(text))
+                )
+        if _INT_TEXT.match(text):
+            try:
+                return int(text)
+            except ValueError:
+                return text
+        return text
+    return value
+
+
+def normalize_call_args(args: dict, resolve_path=None) -> dict:
+    """把工具参数归一化成稳定形态，供「同一调用」判重使用。
+
+    - 字符串去首尾空白；纯数字字符串转 int（`"8000"` 与 `8000` 不再分裂）；
+    - 名为 `path` 的字段用 `resolve_path` 归一化（大小写、`./`、尾随空格、
+      8.3 短名都会收敛到同一个真实路径）；
+    - dict 按 key 排序，list 保持顺序。
+    """
+    if not isinstance(args, dict):
+        return {}
+    return {k: _normalize_value(args[k], k, resolve_path) for k in sorted(args)}
+
+
+def call_key(name: str, args: dict, resolve_path=None) -> str:
+    """同一 (工具, 参数) 的判重键：参数写法不同也要落到同一个键上。"""
+    normalized = normalize_call_args(args, resolve_path)
+    return f"{name}:{json.dumps(normalized, ensure_ascii=False, sort_keys=True)}"
+
+
 class ToolRegistry:
     def __init__(self, config, knowledge=None, wechat=None, confirmer=None):
         self.config = config
@@ -266,8 +333,10 @@ class ToolRegistry:
     def workdir(self) -> Path:
         """文件类工具允许操作的范围。
 
-        配置的目录不可用时**不会**静默放宽到用户主目录，而是退回应用数据目录下的
-        agent_workdir，避免沙箱范围意外变大。
+        未配置时默认使用应用数据目录下的 `agent_workdir`，**不再默认打开整个用户
+        主目录**：主目录里有 .ssh、.aws、浏览器配置、各种 token 文件，一旦模型被
+        提示注入，读文件工具就能把整个家目录翻一遍。
+        配置的目录不可用时同样退回 agent_workdir，避免沙箱范围意外变大。
         """
         configured = str(self.config.section("tools").get("workdir") or "").strip()
         if configured:
@@ -277,9 +346,7 @@ class ToolRegistry:
                 return base.resolve()
             except OSError as exc:
                 log.warning("配置的工作目录不可用（%s），回退到应用数据目录：%s", configured, exc)
-                base = paths.app_data_dir() / "agent_workdir"
-        else:
-            base = Path.home()
+        base = paths.app_data_dir() / "agent_workdir"
         try:
             base.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -303,6 +370,10 @@ class ToolRegistry:
         return specs
 
     # ---- 执行 ----------------------------------------------------------
+    def call_key(self, name: str, args: dict) -> str:
+        """工具调用判重键（参数按本 registry 的工作目录归一化）。"""
+        return call_key(name, args, self.resolve)
+
     def call(self, name: str, args: dict) -> tuple[bool, str]:
         """执行工具，返回 (是否成功, 给模型看的文本结果)。"""
         args = args or {}
@@ -361,7 +432,17 @@ class ToolRegistry:
             text = text[4:]
             if text.lower().startswith("unc\\"):
                 text = "\\\\" + text[4:]
+        self._reject_stream(text)
+        self._reject_remote_path(text)
         candidate = Path(text).expanduser()
+        if candidate.root and not candidate.drive:
+            # \\foo / \foo 会覆盖掉工作目录前缀，落到当前盘根
+            raise ToolError("不支持以反斜杠开头的根路径，请使用工作目录内的相对路径")
+        if candidate.is_absolute() and candidate.drive and base.drive \
+                and candidate.drive.lower() != base.drive.lower():
+            # 先于 resolve() 拒绝：跨盘符可能是映射到远程的网络盘，
+            # 一旦 resolve 就会发起 SMB 连接（可能泄露 NTLM 哈希或卡住）
+            raise ToolError("只允许访问工作目录所在的磁盘")
         if not candidate.is_absolute():
             candidate = base / candidate
         try:
@@ -371,6 +452,38 @@ class ToolRegistry:
         if resolved != base and not resolved.is_relative_to(base):
             raise ToolError(f"路径超出允许范围（仅限 {base}）")
         return resolved
+
+    @staticmethod
+    def _reject_remote_path(text: str) -> None:
+        """在触碰文件系统之前拒绝 UNC / 网络驱动器路径。
+
+        `Path.resolve()` 对 `\\\\server\\share\\x` 会立刻发起 SMB 连接，哪怕后面
+        的边界检查会拒绝它 —— 连接本身已经泄露了 NetNTLMv2 响应，还可能把
+        工具线程卡住几十秒。
+        """
+        if text.startswith(("\\\\", "//")):
+            raise ToolError("不支持 UNC/网络共享路径（会触发对外连接），请使用本机文件")
+        prefix = text[:2]
+        if (len(prefix) == 2 and prefix[1] == ":" and prefix[0].isalpha()
+                and _kernel32 is not None):
+            try:
+                drive_type = _kernel32.GetDriveTypeW(f"{prefix}\\")
+            except Exception:
+                return
+            if drive_type == _DRIVE_REMOTE:
+                raise ToolError("不允许访问网络映射驱动器，请使用本机文件")
+
+    @staticmethod
+    def _reject_stream(text: str) -> None:
+        """拒绝 NTFS 备用数据流写法（`文件:流`）。
+
+        `resolve()` 会原样保留 `hosts:ads` 这种后缀，而 `.env:hidden` 的名字
+        匹配不上凭据文件名规则，等于绕过整道文件名检查，所以这里统一拦掉。
+        盘符后的 `X:` 除外，其余位置出现 `:` 一律拒绝。
+        """
+        rest = text[2:] if len(text) >= 2 and text[1] == ":" and text[0].isalpha() else text
+        if ":" in rest:
+            raise ToolError("不支持 NTFS 数据流路径（形如 文件:流），请改用普通文件路径")
 
     def _reject_sensitive(self, target: Path, check_content: bool = False) -> None:
         """应用自身数据、凭据类文件、疑似密钥内容都不允许交给模型。"""
@@ -385,18 +498,25 @@ class ToolRegistry:
         if _SENSITIVE_NAME.match(target.name):
             raise ToolError("该文件属于凭据/密钥类文件，出于安全考虑不允许读取")
 
-        lowered = {p.lower() for p in target.parts}
+        lowered = [p.lower() for p in target.parts]
         for dirname in _SENSITIVE_DIRS:
             if dirname in lowered:
                 raise ToolError(f"该文件位于 {dirname} 目录（通常存放凭据），不允许读取")
+        parts = [p.lower() for p in target.parts]
+        for parent, name in _SENSITIVE_PAIRS:
+            if name in parts and parent in parts:
+                raise ToolError(f"该文件位于 {parent} 配置目录（通常存放凭据），不允许读取")
 
         if not check_content or not target.is_file():
             return
         try:
             size = target.stat().st_size
-            if 0 < size <= 256 * 1024:
-                sample = target.read_bytes()[:8192].decode("utf-8", "ignore")
-                if _SECRET_CONTENT.search(sample):
+            # 扫描范围必须覆盖所有可能被返回的字节：read_file 最多返回 MAX_READ_CHARS 个字符
+            # （中文可能是字节数的三倍），所以 1 MB 以内的文件整份扫描；超过 1 MB 的
+            # read_file 本来就会拒绝读取，不必再扫。
+            if 0 < size <= MAX_FILE_BYTES:
+                sample = target.read_bytes().decode("utf-8", "ignore")
+                if looks_like_secret(sample):
                     raise ToolError("文件内容疑似包含密钥/令牌，已拒绝返回给模型")
         except OSError:
             return
@@ -404,6 +524,9 @@ class ToolRegistry:
     # ---- 只读工具 ------------------------------------------------------
     def _do_list_dir(self, args: dict) -> str:
         target = self.resolve(args.get("path", "."))
+        # 列目录同样受凭据保护：.ssh / 应用数据目录这类整目录都不能给模型看，
+        # 这里不扫内容（只列文件名），内容侧由 read_file 负责。
+        self._reject_sensitive(target)
         if not target.exists():
             raise ToolError(f"目录不存在：{target}")
         if target.is_file():
@@ -575,8 +698,9 @@ class ToolRegistry:
                     code = proc.wait(timeout=COMMAND_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     _kill_process_tree(proc.pid)
-                    activity.log_activity("system", "tool",
-                                          f"Agent 执行命令超时：{_short(command, 80)}")
+                    activity.log_activity(
+                        "system", "tool",
+                        f"Agent 执行命令超时：{_short(redact_secrets(command), 80)}")
                     raise ToolError(f"命令执行超过 {COMMAND_TIMEOUT} 秒，已终止（含子进程）")
                 sink.seek(0)
                 raw = sink.read(MAX_OUTPUT_CHARS * 4 + 1024)
@@ -585,9 +709,12 @@ class ToolRegistry:
                 _kill_process_tree(proc.pid)
             raise ToolError(f"命令无法执行：{exc}") from exc
 
-        text = _decode_command_output(raw)
-        activity.log_activity("system", "tool",
-                              f"Agent 执行命令（退出码 {code}）：{_short(command, 80)}")
+        # 命令输出先脱敏再交给模型：`env`、`type config` 之类的命令会把密钥
+        # 原样打出来，而这段文本会进入云端模型的上下文和活动日志。
+        text = redact_secrets(_decode_command_output(raw))
+        activity.log_activity(
+            "system", "tool",
+            f"Agent 执行命令（退出码 {code}）：{_short(redact_secrets(command), 80)}")
         if not text.strip():
             return f"退出码：{code}\n（没有输出）"
         if len(text) > MAX_OUTPUT_CHARS:
@@ -605,16 +732,14 @@ class ToolRegistry:
             self.wechat.send_message(contact, text)
         except RuntimeError as exc:
             raise ToolError(str(exc)) from exc
-        activity.log_activity("system", "tool", f"Agent 发送微信给 {contact}：{_short(text, 80)}")
+        activity.log_activity(
+            "system", "tool",
+            f"Agent 发送微信给 {contact}：{_short(redact_secrets(text), 80)}")
         return f"已发送给「{contact}」：{_short(text, 100)}"
 
 
-def build_registry(config, knowledge=None, wechat=None, confirmer=None, enabled=None) -> ToolRegistry:
+def build_registry(config, knowledge=None, wechat=None, confirmer=None) -> ToolRegistry:
     return ToolRegistry(config, knowledge=knowledge, wechat=wechat, confirmer=confirmer)
-
-
-def tool_json_specs(registry: ToolRegistry) -> list[dict]:
-    return registry.specs()
 
 
 def parse_arguments(raw: str) -> dict:

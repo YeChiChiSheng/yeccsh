@@ -1,7 +1,7 @@
 """应用数据目录与常用路径。
 
-配置/知识库/备份放在 %APPDATA%/yeccsh 下；日志与图片默认放外部存储根目录
-（默认 D:/yeccsh），该根目录可配置，不可写时自动回退到 %APPDATA%/yeccsh/storage。
+配置/知识库/备份放在 %APPDATA%/yeccsh 下；日志与图片默认放 %APPDATA%/yeccsh/storage，
+该根目录可配置，不可写时也会回退到同一位置。
 """
 from __future__ import annotations
 
@@ -10,7 +10,18 @@ from pathlib import Path
 
 APP_NAME = "yeccsh"
 
-DEFAULT_STORAGE_ROOT = "D:/yeccsh"
+
+def _default_storage_root() -> str:
+    """默认存储根：放在用户 APPDATA 下，避免依赖机器上可能不存在的盘符。
+
+    旧配置里显式写了 `storage.root` 的继续用旧值（不做强制迁移）。
+    """
+    base = os.environ.get("APPDATA")
+    root = Path(base) / APP_NAME if base else Path.home() / f".{APP_NAME}"
+    return str(root / "storage")
+
+
+DEFAULT_STORAGE_ROOT = _default_storage_root()
 
 # 已设置的外部存储根目录；None 表示尚未探测（此时按默认值懒探测）
 _storage_root: Path | None = None
@@ -88,7 +99,7 @@ def _writable(path: Path) -> bool:
 def set_storage_root(configured: str | os.PathLike | None = None) -> Path:
     """设置日志/图片存储根目录。
 
-    优先使用配置值（默认为 D:/yeccsh），不可写时回退到 %APPDATA%/yeccsh/storage。
+    优先使用配置值（默认为 %APPDATA%/yeccsh/storage），不可写时回退到同一位置。
     可通过 storage_note() 取得回退说明，用于提示用户。
     """
     global _storage_root, _storage_fallback, _storage_note

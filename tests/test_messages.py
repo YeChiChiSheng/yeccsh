@@ -108,3 +108,32 @@ def test_empty_session_id_is_safe(data_home):
     assert store.count("") == 0
     assert store.load("") == []
     assert store.clear("") == 0
+
+
+def test_clear_aborts_when_read_fails(data_home, monkeypatch):
+    """回归：读取失败时绝不能重写文件，否则可能清空全部话题。"""
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "必须保留"})
+    before = paths.messages_file().read_text(encoding="utf-8")
+
+    def boom(self, strict=False):
+        raise OSError("模拟磁盘读取失败")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(MessageStore, "_iter_lines", boom)
+    assert store.clear("s1") == -1
+    assert "读取" in store.last_error
+    assert paths.messages_file().read_text(encoding="utf-8") == before
+
+
+def test_partial_multibyte_tail_does_not_crash(data_home):
+    """文件尾部有半截多字节字符时，载入/统计不能抛 UnicodeDecodeError。"""
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "完整行"})
+    with open(paths.messages_file(), "ab") as f:
+        f.write(b"\xe4\xb8")  # 半个 UTF-8 汉字
+
+    reopened = MessageStore()
+    assert reopened.count("s1") == 1
+    assert [r["content"] for r in reopened.load("s1")] == ["完整行"]
+    assert reopened.total_count() == 1

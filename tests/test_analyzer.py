@@ -34,6 +34,8 @@ LAN = {"id": "lan", "name": "家里服务器", "type": "openai",
     "http://172.16.5.5:1234",
     "http://172.31.255.1:1234",
     "http://169.254.10.10:8000",
+    "http://[fd00::1]:8000",            # IPv6 ULA 属于局域网
+    "http://[fe80::1]:8000",            # IPv6 链路本地
 ])
 def test_local_addresses_are_accepted(url):
     assert is_local_address(url) is True
@@ -50,6 +52,43 @@ def test_local_addresses_are_accepted(url):
     None,
 ])
 def test_remote_addresses_are_rejected(url):
+    assert is_local_address(url) is False
+
+
+@pytest.mark.parametrize("url", [
+    "http://10.evil.com/v1",          # 前缀像内网，实际是公网域名
+    "http://192.168.evil.com",
+    "http://172.16.attacker.net/v1",
+    "http://10.0.0.1.evil.com",
+    "http://169.254.evil.com",
+    "http://127.0.0.1.evil.com",
+    "http://localhost.evil.com",
+    "http://[::1].evil.com",
+])
+def test_hostname_prefix_cannot_fake_local(url):
+    """回归：内网网段前缀的公网域名不能被当成本地地址（不做 DNS 解析）。"""
+    assert is_local_address(url) is False
+
+
+@pytest.mark.parametrize("url", [
+    "http://172.16.5.5:1234",           # 真局域网仍然放行
+    "http://192.168.31.10:8000/v1",
+    "http://169.254.10.10:8000",
+    "http://[::ffff:127.0.0.1]:8000",   # IPv4-mapped IPv6 按内嵌 IPv4 判断
+    "http://[::ffff:192.168.1.20]:8000",
+])
+def test_lan_and_mapped_addresses_still_accepted(url):
+    assert is_local_address(url) is True
+
+
+@pytest.mark.parametrize("url", [
+    "http://[2002:7f00:1::1]:8000",                 # 6to4：is_private 为真，但能出公网
+    "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]:8000",  # Teredo
+    "http://[64:ff9b::7f00:1]:8000",                # NAT64
+    "http://[100::1]:8000",                         # discard-only
+])
+def test_special_ipv6_addresses_are_not_local(url):
+    """回归：6to4/Teredo/NAT64 不能因为 is_private 为真就被当成本地。"""
     assert is_local_address(url) is False
 
 

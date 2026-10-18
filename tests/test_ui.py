@@ -1,6 +1,8 @@
 """主窗口与设置窗口：流式状态机、消息落盘、归类、异常复位。"""
 from __future__ import annotations
 
+import json
+
 import pytest
 from PySide6.QtCore import Qt
 
@@ -233,7 +235,7 @@ def test_send_chat_defers_heavy_work_to_worker(window, config, services, monkeyp
     """回归：发消息不该在界面线程里检索知识库、读历史（文档多了会卡界面）。"""
     captured: dict = {}
 
-    def fake_run(provider, text, context, history, registry=None):
+    def fake_run(provider, text, context, history, registry=None, token=None):
         captured["text"] = text
         captured["context"] = context
         captured["history"] = history
@@ -338,7 +340,7 @@ def test_settings_dialog_pages_and_skill_toggle(window, config, services, schedu
     assert dlg.data_changed is True
 
 
-def test_status_page_reports_state(window, config, services, scheduler, qapp):
+def test_status_page_reports_state(window, config, services, scheduler, qapp, qtbot):
     from yeccsh.ui.settings_dialog import SettingsDialog
 
     services["messages"].append("s1", {"direction": "me", "content": "x"})
@@ -348,6 +350,8 @@ def test_status_page_reports_state(window, config, services, scheduler, qapp):
                          current_project="默认项目")
     status = dlg.stack.widget([k for k, _ in SettingsDialog.PAGES].index("status"))
     status.refresh()
+    # 条数统计在后台线程做，等信号回到界面线程
+    qtbot.waitUntil(lambda: "条" in status.labels["messages"].text(), timeout=3000)
     assert str(services["messages"].total_count()) in status.labels["messages"].text()
     assert "份" in status.labels["knowledge"].text()
     assert status.labels["storage"].text()
@@ -457,6 +461,26 @@ def test_confirm_handler_approves_and_rejects(window, monkeypatch):
     rejected = ToolApproval("run_command", {"command": "x"}, "执行 x")
     window._handle_confirm(rejected)
     assert rejected.approved is False and rejected.wait(0.1) is True
+
+
+def test_confirm_dialog_is_brought_to_front_when_window_hidden(window, monkeypatch):
+    """窗口藏在托盘里时确认框不能弹在看不见的地方，否则用户只能白等到超时。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from yeccsh.services.tools import ToolApproval
+
+    seen: dict[str, bool] = {}
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "raise_", lambda self: seen.setdefault("raised", True))
+    monkeypatch.setattr(QMessageBox, "activateWindow",
+                        lambda self: seen.setdefault("activated", True))
+    window.hide()
+
+    request = ToolApproval("write_file", {"path": "a", "content": "x"}, "写入 a")
+    window._handle_confirm(request)
+
+    assert request.approved is True
+    assert seen.get("raised") and seen.get("activated"), "确认框要主动提到最前"
 
 
 def test_tool_call_confirmation_times_out_without_ui(window, monkeypatch):
@@ -900,6 +924,45 @@ def test_last_tool_round_does_not_execute_tools(window, config, services,
     assert "第2轮想调工具" in text, "最后一轮模型的文字也要交给用户"
 
 
+def test_round_limit_note_is_not_duplicated_with_streaming(window, config, qtbot):
+    """回归：流式正文 + 收尾提示不能整段重渲染（最后一段会显示两遍）。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+
+    config.update_section("tools", enabled=True, max_rounds=1)
+
+    class StreamingTools:
+        def __init__(self):
+            self.cfg = {"name": "假模型"}
+            self.calls = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.calls += 1
+            text = "第一段" if self.calls == 1 else "最终答案"
+            if on_delta is not None:
+                on_delta(text)
+            return ChatResult(content=text, provider="openai",
+                              tool_calls=[ToolCall(id=f"c{self.calls}",
+                                                   name="list_projects", arguments={})])
+
+    class OneRoundRegistry(CountingRegistry):
+        def max_rounds(self):
+            return 1
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    window._run_chat(StreamingTools(), "问题", "", [],
+                     OneRoundRegistry(output="项目清单"))
+    qtbot.wait(400)
+
+    text = window.chat_display.toPlainText()
+    assert text.count("最终答案") == 1, f"收尾提示导致最后一段重复渲染：{text}"
+    assert text.count("第一段") == 1, f"工具前的文字被重复渲染：{text}"
+    assert "上限" in text
+
+
 def test_duplicate_tool_calls_reuse_result(window, config, services, qtbot, monkeypatch):
     """同一轮里相同参数的工具调用只执行一次。"""
     from yeccsh.services.models import ChatResult, ToolCall
@@ -942,6 +1005,341 @@ def test_duplicate_tool_calls_reuse_result(window, config, services, qtbot, monk
     assert "查完了" in window.chat_display.toPlainText()
 
 
+# ---------------- 工具循环的边界（预算 / 上限 / 删除话题 / 多轮流式） ----------------
+class CountingRegistry:
+    """只关心「有没有被执行」的假 registry：不碰磁盘、不弹确认框。"""
+
+    def __init__(self, output: str = "工具输出"):
+        self.output = output
+        self.calls: list[tuple[str, dict]] = []
+
+    def tools_enabled(self):
+        return True
+
+    def max_rounds(self):
+        return 3
+
+    def specs(self):
+        return [{"type": "function", "function": {"name": "list_projects"}}]
+
+    def call_key(self, name, args):
+        return f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+
+    def call(self, name, args):
+        self.calls.append((name, args))
+        return True, self.output
+
+
+def test_budget_exhausted_skips_every_remaining_tool(window, services):
+    """预算归零后一个工具都不能再执行：副作用已经发生，截成空串救不回来。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+
+    class P:
+        cfg = {"name": "假模型"}
+
+        def __init__(self):
+            self.round = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.round += 1
+            if self.round == 1:
+                return ChatResult(provider="openai", tool_calls=[
+                    ToolCall(id="a", name="run_command", arguments={"command": "echo 1"})])
+            if self.round == 2:
+                return ChatResult(provider="openai", tool_calls=[
+                    ToolCall(id="b", name="run_command", arguments={"command": "echo 2"}),
+                    ToolCall(id="c", name="run_command", arguments={"command": "echo 3"}),
+                ])
+            return ChatResult(content="不该走到这里", provider="openai")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    registry = CountingRegistry(output="x" * 100)
+    provider = P()
+    messages: list[dict] = []
+
+    text = window._tool_loop(provider, messages, [], 3, registry, None,
+                             output_budget=10)
+
+    assert len(registry.calls) == 1, f"预算用尽后仍在执行工具：{registry.calls}"
+    assert provider.round == 2, "整轮都被跳过时不该再请求下一轮"
+    assert "预算" in text, "收尾文案要讲清楚为什么没执行"
+    skipped = [m for m in messages
+               if m.get("role") == "tool" and "本次调用未执行" in str(m.get("content"))]
+    assert [m["tool_call_id"] for m in skipped] == ["b", "c"], "每个未执行的调用都要回填"
+
+
+def test_tool_calls_per_round_are_capped(window):
+    """一条消息给 10 个调用：只执行前 8 个，其余回填「已跳过」。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+
+    calls = [ToolCall(id=f"c{i}", name="list_projects", arguments={"n": i})
+             for i in range(10)]
+
+    class P:
+        cfg = {"name": "假模型"}
+
+        def __init__(self):
+            self.round = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.round += 1
+            if self.round == 1:
+                return ChatResult(provider="openai", tool_calls=calls)
+            return ChatResult(content="收尾", provider="openai")
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    registry = CountingRegistry()
+    messages: list[dict] = []
+
+    text = window._tool_loop(P(), messages, [], 3, registry, None, output_budget=100000)
+
+    assert len(registry.calls) == 8, f"单轮最多执行 8 个，实际 {len(registry.calls)}"
+    skipped = [m for m in messages
+               if m.get("role") == "tool" and "过多" in str(m.get("content"))]
+    assert [m["tool_call_id"] for m in skipped] == ["c8", "c9"]
+    assert text == "收尾"
+
+
+def test_multi_round_stream_renders_final_reply_once(window, config, services, qtbot):
+    """两轮工具 + 流式：最后一段回复只能被渲染一次（否则界面上会出现两遍）。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+
+    config.update_section("tools", enabled=True, max_rounds=3, list_projects=True)
+
+    class StreamingTools:
+        cfg = {"name": "假模型", "model": "fake"}
+
+        def __init__(self):
+            self.round = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.round += 1
+            chunks = ["第一段"] if self.round == 1 else ["最终", "答案"]
+            if on_delta is not None:
+                for chunk in chunks:
+                    on_delta(chunk)
+            if self.round == 1:
+                return ChatResult(content="第一段", provider="openai", tool_calls=[
+                    ToolCall(id="a", name="list_projects", arguments={})])
+            return ChatResult(content="最终答案", provider="openai")
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    window._stream_session = sid
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+
+    registry = CountingRegistry(output="项目清单")
+    window._run_chat(StreamingTools(), "问题", "", [], registry)
+    qtbot.wait(300)
+
+    text = window.chat_display.toPlainText()
+    assert text.count("最终答案") == 1, f"最后一段被重复渲染：{text}"
+    assert text.count("第一段") == 1, f"工具前的文字也不该重复：{text}"
+    contents = [r["content"] for r in services["messages"].load(sid)
+                if r["direction"] == "assistant"]
+    assert contents == ["第一段", "最终答案"], f"落盘不能重复：{contents}"
+
+
+def test_stream_prefix_restored_after_topic_switch(window):
+    """生成中切走再切回：已经流出来的前缀要补回来，后续分片接着写。"""
+    window._new_topic(None)
+    sid = window._current_session_id
+    window._new_topic(None)
+    other = window._current_session_id
+    window._select_topic(sid)
+
+    window._stream_session = sid
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    window._on_chat_delta("已经流出的")
+    window._select_topic(other)     # 生成中切走
+    window._select_topic(sid)       # 再切回来
+
+    assert "已经流出的" in window.chat_display.toPlainText(), "切回来必须能看到已流出的前缀"
+    window._on_chat_delta("后半段")
+    assert "已经流出的后半段" in window.chat_display.toPlainText()
+
+
+def test_deleted_topic_stops_deltas_and_tool_loop(window, services, monkeypatch):
+    """生成中删掉话题：残余分片不能插进空视图，工具循环也要立刻停手。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    window._reload_topics()
+    item = window.topic_list.item(0)
+
+    window._stream_session = sid
+    window._stream_text = []
+    window._stream_rendered = False
+    window._chat_busy = True
+    window._on_chat_delta("删除前")
+
+    monkeypatch.setattr(window, "_confirm_destructive", lambda *a: True)
+    window._delete_topic(item)
+    assert window._stream_session is None
+
+    before = window.chat_display.toPlainText()
+    window._on_chat_delta("删除后不该出现")
+    assert window.chat_display.toPlainText() == before, "残余分片不能往空视图里插字"
+
+    # 工作线程还在跑（判重与删除检查都以循环开始时的会话快照为准）
+    window._stream_session = sid
+    registry = CountingRegistry()
+
+    class P:
+        cfg = {"name": "假模型"}
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            return ChatResult(provider="openai", tool_calls=[
+                ToolCall(id="a", name="run_command", arguments={"command": "echo hi"})])
+
+    text = window._tool_loop(P(), [], [], 3, registry, None)
+
+    assert registry.calls == [], "话题已删除，不能再执行工具"
+    assert "删除" in text
+    assert services["messages"].count(sid) == 0
+
+
+# ---------------- 停止生成（请求令牌 / 取消） ----------------
+
+def _start_quiet_chat(window, monkeypatch, tokens: list):
+    """走一遍 _send_chat，但工作线程换成只记录令牌的假函数（不联网、不起线程）。"""
+    window.config.set("providers", [{"id": "x", "name": "假", "type": "openai",
+                                     "base_url": "http://127.0.0.1:1",
+                                     "model": "m", "api_key": "k"}])
+    window.config.save()
+
+    def fake_run(provider, text, context, history, registry=None, token=None):
+        tokens.append(token)
+
+    monkeypatch.setattr(window, "_run_chat", fake_run)
+    window.chat_input.setText("问题")
+    window._send_chat()
+
+
+def test_stop_cancels_and_saves_streamed_text_once(window, services, monkeypatch):
+    """回归：模型卡住时没有取消入口（最长要等 5×300 秒）。停止要立刻生效。"""
+    tokens: list = []
+    _start_quiet_chat(window, monkeypatch, tokens)
+    sid = window._current_session_id
+    assert window._chat_busy is True
+    assert window.send_btn.text() == "停止", "生成中同一个按钮应变成「停止」"
+
+    window._on_chat_delta("已经流出的前半句")
+    window.send_btn.click()   # 生成中点击 = 停止
+
+    assert window._chat_busy is False
+    assert window.send_btn.text() == "发送"
+    assert window.send_btn.isEnabled(), "停止后必须能马上发下一条"
+    assert "已停止" in window.hint_label.text()
+    records = services["messages"].load(sid)
+    assert records[-1]["content"] == "已经流出的前半句\n[已停止生成]"
+    assert window.chat_display.toPlainText().count("[已停止生成]") == 1
+
+    # 再点一次：此时已经是「发送」，空输入什么都不做，更不能把标注落第二遍
+    window.send_btn.click()
+    assert sum("[已停止生成]" in r["content"]
+               for r in services["messages"].load(sid)) == 1
+
+
+def test_late_reply_with_old_token_is_discarded(window, services, monkeypatch):
+    """停止后迟到的回复/分片：不落盘、不渲染、不改新请求的状态。"""
+    tokens: list = []
+    _start_quiet_chat(window, monkeypatch, tokens)
+    sid = window._current_session_id
+    old_token = tokens[-1]
+
+    window._on_chat_delta("停止前的半句")
+    window.send_btn.click()
+    before_text = window.chat_display.toPlainText()
+    before_count = services["messages"].count(sid)
+
+    window._append_reply("迟到的完整回复", old_token)
+    window._on_chat_delta("迟到的分片", old_token)
+
+    assert window.chat_display.toPlainText() == before_text
+    assert services["messages"].count(sid) == before_count
+    assert window._chat_busy is False and window.send_btn.text() == "发送"
+
+    # 旧令牌也不能把「新请求」的状态复位掉
+    window.chat_input.setText("第二个问题")
+    window._send_chat()
+    assert window._chat_busy is True
+    window._append_reply("更迟到的回复", old_token)
+    assert window._chat_busy is True, "旧请求不能复位新请求"
+    assert window.send_btn.text() == "停止"
+    assert "更迟到的回复" not in window.chat_display.toPlainText()
+
+
+def test_cancelled_tool_loop_executes_no_tools(window):
+    """取消之后：既不再请求模型，也一个工具都不执行（副作用收不回来）。"""
+    from yeccsh.services.models import ChatResult, ToolCall
+    from yeccsh.ui.main_window import _CANCELLED
+
+    class P:
+        cfg = {"name": "假模型"}
+
+        def __init__(self):
+            self.round = 0
+
+        def chat_with_tools(self, messages, on_delta=None, tools=None):
+            self.round += 1
+            # 模拟用户在这次模型请求还没回来时点了「停止」
+            window._chat_token += 1
+            return ChatResult(provider="openai", tool_calls=[
+                ToolCall(id="a", name="run_command",
+                         arguments={"command": "echo 不该执行"})])
+
+    window._new_topic(None)
+    window._stream_session = window._current_session_id
+    registry = CountingRegistry()
+    token = window._chat_token
+
+    # 1) 请求途中取消：本轮的结果不能再变成工具调用
+    provider = P()
+    text = window._tool_loop(provider, [], [], 3, registry, None, token=token)
+    assert text == _CANCELLED, "取消必须返回哨兵，而不是伪装成一句正常回复"
+    assert registry.calls == [], f"取消后仍在执行工具：{registry.calls}"
+    assert provider.round == 1
+
+    # 2) 第一次请求之前就已取消：连模型都不该再请求
+    stale = window._chat_token
+    window._chat_token += 1
+    provider2 = P()
+    assert window._tool_loop(provider2, [], [], 3, registry, None,
+                             token=stale) == _CANCELLED
+    assert provider2.round == 0, "已取消的请求不该再发起模型调用"
+    assert registry.calls == []
+
+
+def test_new_request_after_stop_works(window, services, monkeypatch):
+    """停止后再发一条：新令牌生效，旧令牌的结果一律丢弃。"""
+    tokens: list = []
+    _start_quiet_chat(window, monkeypatch, tokens)
+    sid = window._current_session_id
+    old_token = tokens[-1]
+    window.send_btn.click()          # 停止
+
+    window.chat_input.setText("第二个问题")
+    window.send_btn.click()          # 空闲时点击 = 发送
+    new_token = tokens[-1]
+    assert new_token > old_token
+    assert window._chat_busy is True
+
+    window._append_reply("新请求的回答", new_token)
+    assert window._chat_busy is False
+    assert window.send_btn.text() == "发送"
+    contents = [r["content"] for r in services["messages"].load(sid)]
+    assert "新请求的回答" in contents
+    assert "新请求的回答" in window.chat_display.toPlainText()
+
+
 # ---------------- 时间校准（UI 与提示） ----------------
 
 def test_data_page_clock_settings_persist(window, config, services, scheduler, qapp):
@@ -982,7 +1380,7 @@ def test_data_page_clock_settings_persist(window, config, services, scheduler, q
         clock.set_mode("system")
 
 
-def test_clock_fixes_system_time_when_offset_large(window, config, monkeypatch):
+def test_clock_fixes_system_time_when_offset_large(window, config, monkeypatch, qtbot):
     """默认（跟随系统）下偏差大就直接校正系统时钟，校正后软件时间就是准的。"""
     from yeccsh.services.clock import Clock
 
@@ -1001,13 +1399,14 @@ def test_clock_fixes_system_time_when_offset_large(window, config, monkeypatch):
     window.set_hint("")
 
     window._check_clock_status()
+    # 校正跑在后台线程：等待信号回到界面线程
+    qtbot.waitUntil(lambda: "已校正系统时钟" in window.hint_label.text(), timeout=3000)
     assert called["n"] == 1
-    assert "已校正系统时钟" in window.hint_label.text()
     assert fake.offset_seconds() == 0, "系统时钟已校正，不该再留着偏差"
     assert fake.mode() == "system"
 
 
-def test_clock_falls_back_to_network_when_fix_fails(window, config, monkeypatch):
+def test_clock_falls_back_to_network_when_fix_fails(window, config, monkeypatch, qtbot):
     """校正不了系统时钟时退回网络时间，保证记录里的日期不出错。"""
     from yeccsh.services.clock import Clock
 
@@ -1022,8 +1421,8 @@ def test_clock_falls_back_to_network_when_fix_fails(window, config, monkeypatch)
     window._clock_checked = False
 
     window._check_clock_status()
+    qtbot.waitUntil(lambda: "网络时间" in window.hint_label.text(), timeout=3000)
     assert "失败" in window.hint_label.text()
-    assert "网络时间" in window.hint_label.text()
     assert fake.mode() == "network"
 
 
@@ -1245,3 +1644,230 @@ def test_toggle_telegram_stops_when_listening(window, config, services, monkeypa
     assert svc.listening() is False
     assert window.telegram_toggle_btn.text() == "启动 TG 监听"
     assert window.telegram_status_label.text().startswith("TG监听未")
+
+
+def test_telegram_logout_runs_in_background(config, services, qtbot, monkeypatch):
+    """回归：退出登录在 UI 线程里断连+吊销，最坏要白屏 30 秒。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from yeccsh.ui import telegram_page as tg_module
+    from yeccsh.ui.telegram_page import TelegramPage
+
+    svc = services["telegram"]
+    svc._listening = True
+    called: list[str] = []
+
+    def fake_stop():
+        called.append("stop")
+        svc._listening = False
+
+    monkeypatch.setattr(svc, "stop", fake_stop)
+    monkeypatch.setattr(svc, "forget_session", lambda: called.append("forget"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+
+    page = TelegramPage(config, svc)
+    qtbot.addWidget(page)
+
+    started: dict = {}
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, daemon=None, **kw):
+            started["target"] = target
+            started["name"] = name
+            started["daemon"] = daemon
+
+        def start(self):
+            started["started"] = True
+
+    monkeypatch.setattr(tg_module.threading, "Thread", FakeThread)
+    page._do_logout()
+
+    assert started.get("started") is True, "退出登录必须放到后台线程"
+    assert started["daemon"] is True, "后台线程要能随进程退出"
+    assert called == [], "UI 线程里不能真的去断连/删凭据"
+    assert page.logout_btn.isEnabled() is False
+    assert page.listen_btn.isEnabled() is False
+    assert page.enabled_cb.isEnabled() is False
+    assert "正在退出登录" in page.status_label.text()
+
+    started["target"]()          # 后台线程跑完
+    qtbot.waitUntil(lambda: page._busy is False, timeout=2000)
+    assert called == ["stop", "forget"]
+    assert config.section("telegram").get("enabled") is False
+    assert page.enabled_cb.isEnabled() is True, "完成后控件必须恢复"
+    assert page.enabled_cb.isChecked() is False
+    assert page.login_btn.isEnabled() is True
+    assert "已删除本地登录凭据" in page.status_label.text()
+
+
+def test_telegram_logout_failure_restores_controls(config, services, qtbot, monkeypatch):
+    """退出登录异常也要回界面线程：控件恢复可用并显示提示，不能永久禁用。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from yeccsh.services.telegram import TelegramError
+    from yeccsh.ui.telegram_page import TelegramPage
+
+    svc = services["telegram"]
+
+    def boom():
+        raise TelegramError("无法连接 Telegram（如需代理请在设置里填写）")
+
+    monkeypatch.setattr(svc, "stop", lambda: None)
+    monkeypatch.setattr(svc, "forget_session", boom)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    warnings: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning",
+                        lambda parent, title, text, *a, **k: warnings.append(text))
+
+    page = TelegramPage(config, svc)
+    qtbot.addWidget(page)
+    page._do_logout()
+    qtbot.waitUntil(lambda: page._busy is False, timeout=5000)
+
+    assert warnings and "无法连接 Telegram" in warnings[0]
+    assert "失败" in page.status_label.text()
+    assert page.enabled_cb.isEnabled() is True
+    assert page.login_btn.isEnabled() is True
+
+
+# ---------------- 批量重建索引的状态机 ----------------
+
+def test_reindex_all_resets_state_and_reports(window, services, monkeypatch, qtbot):
+    """回归：重建完成信号没人接时 _reindexing 永远为真，「重建全部」会永久卡在「请稍候」。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda parent, title, text, *a, **k: shown.append(title))
+    monkeypatch.setattr(services["knowledge"], "reindex_all",
+                        lambda: {"total": 2, "done": 1, "failed": 1})
+
+    window._reindex_all()
+    assert window._reindexing is True
+    qtbot.waitUntil(lambda: window._reindexing is False, timeout=5000)
+    assert shown == ["重建完成"]
+
+    # 状态已复位：第二次点击必须真的开工，而不是只弹「正在重建索引，请稍候…」
+    window.set_hint("")
+    window._reindex_all()
+    qtbot.waitUntil(lambda: window._reindexing is False, timeout=5000)
+    assert shown == ["重建完成", "重建完成"]
+    assert "请稍候" not in window.hint_label.text()
+
+
+# ---------------- 退出时的后台服务清理 ----------------
+
+def test_shutdown_services_stops_services_once():
+    """退出必须停掉微信/Telegram 监听；托盘退出与 aboutToQuit 都会调，必须幂等。"""
+    import app as app_module
+
+    calls: list[str] = []
+
+    class FakeWindow:
+        def prepare_quit(self):
+            calls.append("window")
+
+    class FakeWechat:
+        def stop_listening(self):
+            calls.append("wechat")
+
+    class FakeTelegram:
+        def stop(self):
+            calls.append("telegram")
+
+    class FakeScheduler:
+        def shutdown(self):
+            calls.append("scheduler")
+
+    win = FakeWindow()
+    services = {"wechat": FakeWechat(), "telegram": FakeTelegram()}
+    app_module.shutdown_services(win, services, FakeScheduler())
+    assert calls == ["window", "wechat", "telegram", "scheduler"]
+
+    app_module.shutdown_services(win, services, FakeScheduler())
+    assert calls == ["window", "wechat", "telegram", "scheduler"], "重复调用不该再停一遍"
+
+
+def test_shutdown_services_survives_stuck_service():
+    """某一步卡住/报错不能连累后面的清理（微信卡在 COM 调用里是已知情况）。"""
+    import app as app_module
+
+    calls: list[str] = []
+
+    class StuckWechat:
+        def stop_listening(self):
+            raise OSError("微信 COM 调用没有响应")
+
+    class FakeTelegram:
+        def stop(self):
+            calls.append("telegram")
+
+    class FakeScheduler:
+        def shutdown(self):
+            calls.append("scheduler")
+
+    class FakeWindow:
+        def prepare_quit(self):
+            calls.append("window")
+
+    app_module.shutdown_services(FakeWindow(), {"wechat": StuckWechat(),
+                                                "telegram": FakeTelegram()},
+                                 FakeScheduler())
+    assert calls == ["window", "telegram", "scheduler"]
+
+
+def test_shutdown_services_twice_on_real_window(window, services, scheduler):
+    """两条退出路径（托盘退出 + aboutToQuit）都走同一个函数，第二次不能抛异常。"""
+    import app as app_module
+
+    app_module.shutdown_services(window, services, scheduler)
+    app_module.shutdown_services(window, services, scheduler)
+    assert window._quitting is True, "prepare_quit 应已生效（closeEvent 不再藏窗口）"
+
+
+# ---------------- Telegram 登录：控件只在界面线程读 ----------------
+
+def test_telegram_login_reads_phone_on_ui_thread(config, services, qtbot, monkeypatch):
+    """回归：_login_worker 在后台线程里读 self.phone_edit 违反 Qt 线程亲和性。"""
+    from PySide6.QtWidgets import QLineEdit, QMessageBox
+
+    from yeccsh.ui import telegram_page as tg_module
+    from yeccsh.ui.telegram_page import TelegramPage
+
+    config.update_section("telegram", api_id="123", api_hash="abc",
+                          phone="+8613800000000")
+    svc = services["telegram"]
+    monkeypatch.setattr(svc, "configured", lambda: True)
+    seen: dict = {}
+
+    def fake_login(phone):
+        seen["phone"] = phone
+        return {"note": "登录成功", "user": "张三"}
+
+    monkeypatch.setattr(svc, "login", fake_login)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+
+    page = TelegramPage(config, svc)
+    qtbot.addWidget(page)
+
+    started: dict = {}
+
+    class FakeThread:
+        def __init__(self, target=None, args=(), name=None, daemon=None, **kw):
+            started["target"] = target
+            started["args"] = args
+
+        def start(self):
+            started["started"] = True
+
+    monkeypatch.setattr(tg_module.threading, "Thread", FakeThread)
+    page._do_login()
+    assert started.get("started") is True
+    assert started["args"] == ("+8613800000000",), "手机号必须由界面线程取好再传参"
+
+    # 把控件「锁死」：worker 只认参数，不该再碰任何 Qt 控件
+    monkeypatch.setattr(QLineEdit, "text",
+                        lambda self: pytest.fail("后台线程不该读控件"))
+    started["target"](*started["args"])
+    assert seen["phone"] == "+8613800000000"

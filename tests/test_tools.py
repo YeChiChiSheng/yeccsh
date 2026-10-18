@@ -327,16 +327,23 @@ def test_build_registry_helper(config):
 # ---------------- 凭据保护与命令编码（本轮补充） ----------------
 
 def test_env_file_is_refused(registry, workdir):
-    (workdir / ".env").write_text("API_KEY=sk-should-not-leak", encoding="utf-8")
+    leak = "sk-" + "should-not-leak"  # 假密钥运行时拼接，避免被 secret scanning 误报
+    (workdir / ".env").write_text("API_KEY=" + leak, encoding="utf-8")
     ok, output = registry.call("read_file", {"path": ".env"})
     assert ok is False and "凭据" in output
-    assert "sk-should-not-leak" not in output
+    assert leak not in output
 
 
 @pytest.mark.parametrize("name", [
     "id_rsa", "id_ed25519", "server.pem", "cert.key", "creds.p12",
     "store.jks", "secrets.json", "secret.yaml", "credentials.json",
     ".netrc", "_netrc", ".npmrc", "login.data", "key4.db",
+    # 常见但没有被旧黑名单覆盖的凭据文件
+    ".pgpass", ".my.cnf", ".vault-token", ".envrc", ".htpasswd",
+    "passwords.txt", "credentials.txt", "Login Data",
+    "application_default_credentials.json", "client_secret_123.json",
+    "service_account_prod.json", "cookies.sqlite", "logins.json",
+    "wallet.dat", "vpn.ovpn",
 ])
 def test_sensitive_names_are_refused(registry, workdir, name):
     (workdir / name).write_text("secret-material-xyz", encoding="utf-8")
@@ -345,23 +352,82 @@ def test_sensitive_names_are_refused(registry, workdir, name):
     assert "secret-material-xyz" not in output
 
 
+@pytest.mark.parametrize("body", [
+    "oauth_token: gho_abcdefghijklmnopqrstuvwxyz0123456789",
+    "client_secret=GOCSPX-abcdefghijklmnopqrstuvwxyz",
+    "vault_token: hvs.CAESIJabcdefghijklmnopqrstuvwxyz012345",
+    "password=hunter2-not-for-cloud",
+    "postgres://alice:s3cret@db.internal/app",
+    # 私钥块头/尾同样拼接，避免 secret scanning 把测试数据当成真密钥
+    "-----BEGIN " + "OPENSSH PRIVATE KEY-----" + "\nAAAA\n" + "-----END " + "OPENSSH PRIVATE KEY-----",
+])
+def test_secret_content_is_refused(registry, workdir, body):
+    """文件名可以改，内容里的密钥形态不能放行。"""
+    (workdir / "notes.txt").write_text(body, encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": "notes.txt"})
+    assert ok is False, f"疑似密钥内容不应返回给模型：{body[:20]}"
+    assert "hunter2" not in output
+
+
+def test_default_workdir_is_dedicated_workspace_not_home(config):
+    """默认工作目录不能再是整个用户主目录。"""
+    config.update_section("tools", workdir="")
+    reg = ToolRegistry(config)
+    work = reg.workdir()
+    assert work.name == "agent_workdir"
+    assert work != Path.home()
+    assert work.exists()
+
+
+def test_unc_path_is_rejected_before_resolve(registry, monkeypatch):
+    """UNC 路径必须在 resolve() 之前拒绝，否则已经发起 SMB 连接。"""
+    from yeccsh.services.tools import ToolError
+
+    real_resolve = Path.resolve
+
+    def guarded_resolve(self, *args, **kwargs):
+        if str(self).startswith("\\\\"):
+            raise AssertionError("UNC 路径已经进入 resolve()，会触发 SMB 连接")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", guarded_resolve)
+    with pytest.raises(ToolError) as exc:
+        registry.resolve(r"\\attacker\share\passwords.txt")
+    assert "UNC" in str(exc.value)
+
+
+def test_run_command_output_is_redacted(config, workdir):
+    """命令输出里的密钥不能原样交给模型，也不能原样写进活动日志。"""
+    config.update_section("tools", run_command=True)
+    reg = ToolRegistry(config, confirmer=lambda *a: True)
+    ok, output = reg.call("run_command",
+                          {"command": "echo password=hunter2-not-for-cloud"})
+    assert ok is True
+    assert "hunter2-not-for-cloud" not in output
+    assert "***" in output
+    logged = "\n".join(e.get("content") or "" for e in activity.read_activities())
+    assert "hunter2-not-for-cloud" not in logged
+
+
 def test_app_config_with_api_key_is_refused(registry, config, workdir, data_home):
     # 应用配置在工作目录内时才轮得到「敏感文件」这道检查
     config.update_section("tools", workdir=str(paths.app_data_dir()))
+    key = "sk-" + "secret-key"  # 假密钥运行时拼接，避免被 secret scanning 误报
     cfg_path = paths.app_data_dir() / "config.json"
-    cfg_path.write_text('{"providers":[{"api_key":"sk-secret-key"}]}', encoding="utf-8")
+    cfg_path.write_text('{"providers":[{"api_key":"%s"}]}' % key, encoding="utf-8")
     ok, output = registry.call("read_file", {"path": str(cfg_path)})
     assert ok is False
     assert "应用自身的数据目录" in output or "API Key" in output
-    assert "sk-secret-key" not in output
+    assert key not in output
 
 
 def test_config_backup_file_is_refused(registry, config, data_home):
     config.update_section("tools", workdir=str(paths.app_data_dir()))
+    key = "sk-" + "old-key"  # 假密钥运行时拼接，避免被 secret scanning 误报
     bad = paths.app_data_dir() / "config.bad-20260101_000000.json"
-    bad.write_text('{"providers":[{"api_key":"sk-old-key"}]}', encoding="utf-8")
+    bad.write_text('{"providers":[{"api_key":"%s"}]}' % key, encoding="utf-8")
     ok, output = registry.call("read_file", {"path": str(bad)})
-    assert ok is False and "sk-old-key" not in output
+    assert ok is False and key not in output
 
 
 def test_normal_file_still_readable(registry, workdir):
@@ -506,3 +572,148 @@ def test_extract_handles_gbk_file(tmp_path):
     p.write_bytes("中文GBK内容".encode("gbk"))
     text = extract.extract_text(p)
     assert text is not None and "中文GBK内容" in text
+
+
+@pytest.mark.parametrize("body", [
+    "这是一段没有BOM标记的中文内容，用于验证编码识别是否正确。",
+    # 全中文、几乎没有 ASCII：NUL 比例很低，旧阈值会漏判
+    "明天下午三点开会讨论项目进度和下周计划请准备好相关资料",
+])
+def test_extract_detects_utf16_without_bom(tmp_path, body):
+    """回归：无 BOM 的 UTF-16 中文不能被当成 GBK 解出乱码。"""
+    from yeccsh.services import extract
+
+    p = tmp_path / "u16-nobom.txt"
+    p.write_bytes(body.encode("utf-16-le"))
+    text = extract.extract_text(p)
+    assert text is not None, "应识别为 UTF-16 而不是放弃索引"
+    assert body in text
+
+
+# ---------------- 凭据过滤的三处缺口（本轮补充） ----------------
+
+def test_list_dir_rejects_sensitive_dir(registry, workdir):
+    """回归：列目录以前完全不筛凭据目录，`.ssh` 里的 id_rsa 名字会漏给模型。"""
+    ssh = workdir / ".ssh"
+    ssh.mkdir()
+    (ssh / "id_rsa").write_text("secret-key", encoding="utf-8")
+    ok, output = registry.call("list_dir", {"path": ".ssh"})
+    assert ok is False and "id_rsa" not in output
+
+
+def test_list_dir_rejects_app_data_dir(registry, config, data_home):
+    """回归：工作目录设成应用数据目录时，也不允许把 data/、config.json 列出来。"""
+    config.update_section("tools", workdir=str(paths.app_data_dir()))
+    (paths.app_data_dir() / "config.json").write_text("{}", encoding="utf-8")
+    ok, output = registry.call("list_dir", {"path": "."})
+    assert ok is False and "应用自身的数据目录" in output
+    assert "config.json" not in output
+
+
+def test_list_dir_still_lists_normal_subdir(registry, workdir):
+    sub = workdir / "sub"
+    sub.mkdir()
+    (sub / "a.txt").write_text("hello", encoding="utf-8")
+    ok, output = registry.call("list_dir", {"path": "sub"})
+    assert ok is True and "a.txt" in output
+
+
+def test_read_file_rejects_ntfs_stream(registry, workdir):
+    """回归：`.env:hidden` 以前靠 `.env` 的后缀绕过文件名检查。"""
+    leak = "sk-" + "stream-leak"  # 假密钥运行时拼接，避免被 secret scanning 误报
+    (workdir / ".env").write_text("API_KEY=" + leak, encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": ".env:hidden"})
+    assert ok is False and "数据流" in output
+    assert leak not in output
+
+
+def test_read_file_rejects_stream_on_ordinary_name(registry, workdir):
+    (workdir / "hosts").write_text("127.0.0.1 localhost", encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": "hosts:ads"})
+    assert ok is False and "数据流" in output
+    assert "127.0.0.1" not in output
+
+
+def test_write_file_rejects_ntfs_stream(config, workdir):
+    config.update_section("tools", write_file=True)
+    reg = ToolRegistry(config, confirmer=lambda *a: True)
+    ok, output = reg.call("write_file", {"path": ".env:conf", "content": "注入"})
+    assert ok is False and "数据流" in output
+    assert not (workdir / ".env").exists()
+
+
+def test_large_file_with_private_key_is_refused(registry, workdir):
+    """回归：内容扫描以前只覆盖 256KB 且只看前 8KB，300KB 的密钥文件能整份返回。"""
+    big = workdir / "notes.txt"
+    header = "-----BEGIN " + "RSA PRIVATE KEY-----"  # 拼接后与真私钥块头逐字一致
+    big.write_text(header + "\n" + "x" * (300 * 1024), encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": "notes.txt"})
+    assert ok is False and "密钥" in output
+    assert header not in output
+
+
+def test_secret_far_into_file_is_refused(registry, workdir):
+    """能返回的内容必须全都扫描过：密钥出现在 8KB 之后同样要拒绝。"""
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"  # AWS 风格的假 Access Key
+    body = "普通内容" * 2000 + "\n" + key + "\n"
+    (workdir / "log.txt").write_text(body, encoding="utf-8")
+    ok, output = registry.call("read_file", {"path": "log.txt", "max_chars": 8000})
+    assert ok is False and "AKIA" not in output
+
+
+# ---------------- 调用判重键（参数归一化） ----------------
+def test_call_key_normalizes_relative_paths(registry, workdir):
+    """`a.txt` 与 `./a.txt` 是同一个文件，判重键必须一致。"""
+    (workdir / "a.txt").write_text("内容", encoding="utf-8")
+    assert (registry.call_key("read_file", {"path": "a.txt"})
+            == registry.call_key("read_file", {"path": "./a.txt"}))
+    assert (registry.call_key("read_file", {"path": "a.txt"})
+            == registry.call_key("read_file", {"path": ".\\a.txt"}))
+
+
+def test_call_key_strips_trailing_spaces_in_path(registry, workdir):
+    (workdir / "a.txt").write_text("内容", encoding="utf-8")
+    assert (registry.call_key("read_file", {"path": "a.txt "})
+            == registry.call_key("read_file", {"path": "a.txt"}))
+
+
+def test_call_key_coerces_numeric_strings(registry, workdir):
+    """8000 与 "8000" 不能分裂成两个键，否则同一调用会被执行两次。"""
+    (workdir / "a.txt").write_text("内容", encoding="utf-8")
+    assert (registry.call_key("read_file", {"path": "a.txt", "max_chars": 8000})
+            == registry.call_key("read_file", {"path": "a.txt", "max_chars": "8000"}))
+    assert (registry.call_key("read_file", {"path": "a.txt", "max_chars": " 8000 "})
+            == registry.call_key("read_file", {"path": "a.txt", "max_chars": 8000}))
+
+
+def test_call_key_ignores_argument_order(registry, workdir):
+    (workdir / "a.txt").write_text("内容", encoding="utf-8")
+    assert (registry.call_key("read_file", {"path": "a.txt", "max_chars": 8000})
+            == registry.call_key("read_file", {"max_chars": 8000, "path": "a.txt"}))
+
+
+def test_call_key_keeps_different_calls_apart(registry, workdir):
+    (workdir / "a.txt").write_text("内容", encoding="utf-8")
+    (workdir / "b.txt").write_text("内容", encoding="utf-8")
+    assert (registry.call_key("read_file", {"path": "a.txt"})
+            != registry.call_key("read_file", {"path": "b.txt"}))
+    assert (registry.call_key("read_file", {"path": "a.txt"})
+            != registry.call_key("list_dir", {"path": "a.txt"}))
+
+
+def test_call_key_falls_back_when_path_is_outside_workdir(registry, workdir, tmp_path):
+    """resolve() 拒绝的路径不能抛出去，退回 normcase(abspath()) 即可。"""
+    outside = str(tmp_path / "outside.txt")
+    first = registry.call_key("read_file", {"path": outside})
+    second = registry.call_key("read_file", {"path": outside + " "})
+    assert first == second
+    assert "read_file" in first
+
+
+def test_normalize_call_args_keeps_list_order():
+    from yeccsh.services.tools import normalize_call_args
+
+    assert normalize_call_args({"items": ["a", "b"]}) == {"items": ["a", "b"]}
+    assert normalize_call_args({"items": ["b", "a"]}) != {"items": ["a", "b"]}
+    assert normalize_call_args({"nested": {"k": " 1 "}}) == {"nested": {"k": 1}}
+    assert normalize_call_args(None) == {}

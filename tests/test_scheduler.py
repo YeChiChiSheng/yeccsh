@@ -112,6 +112,41 @@ def test_catch_up_monthly_previous_month(config, scheduler, frozen):
     assert (paths.logs_dir() / "monthly" / "month_2026-09.md").exists()
 
 
+def test_catch_up_generates_both_missing_months(config, scheduler, frozen):
+    """回归：上月与本月都缺失时，不能因为补了上月就跳过本月。"""
+    scheduler._catch_up()
+    monthly = paths.logs_dir() / "monthly"
+    assert (monthly / "month_2026-09.md").exists()
+    assert (monthly / "month_2026-10.md").exists()
+
+
+def test_job_lock_prevents_duplicate_daily_run(config, scheduler, monkeypatch):
+    """启动补做与 18:00 cron 是不同 job，同一任务不能并发跑两次。"""
+    calls = {"n": 0}
+
+    def fake_daily(projects):
+        calls["n"] += 1
+        return None
+
+    monkeypatch.setattr(summarize_module, "daily_log", fake_daily)
+    lock = scheduler._locks.setdefault("daily_log", scheduler_module.threading.Lock())
+    lock.acquire()
+    try:
+        scheduler._daily()
+    finally:
+        lock.release()
+    assert calls["n"] == 0, "同一任务已在运行时必须跳过"
+
+    scheduler._daily()
+    assert calls["n"] == 1
+
+
+def test_scheduler_uses_daemon_executor(config, scheduler):
+    """退出时不能被正在跑的模型请求拖住：执行器线程必须是 daemon。"""
+    assert isinstance(scheduler._scheduler._executors["default"],
+                      scheduler_module.DaemonThreadExecutor)
+
+
 def test_catch_up_backs_up_when_missing_today(config, scheduler, frozen):
     _write_activity("2026-10-31", "今天有活动")
     scheduler._catch_up()

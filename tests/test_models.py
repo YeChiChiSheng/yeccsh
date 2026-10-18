@@ -18,12 +18,17 @@ from yeccsh.services.models import (
 
 class FakeAPI(http.server.BaseHTTPRequestHandler):
     responses: dict[str, tuple[bytes, str]] = {}
+    statuses: dict[str, int] = {}
+    locations: dict[str, str] = {}
 
     def _respond(self):
         body, ctype = self.responses.get(self.path, (b"{}", "application/json"))
-        self.send_response(200)
+        status = self.statuses.get(self.path, 200)
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if self.path in self.locations:
+            self.send_header("Location", self.locations[self.path])
         self.end_headers()
         self.wfile.write(body)
 
@@ -37,6 +42,8 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_api():
     FakeAPI.responses = {}
+    FakeAPI.statuses = {}
+    FakeAPI.locations = {}
     # 用多线程服务器：单线程的 HTTPServer 在连续请求时会偶发连接被中止
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeAPI)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -83,6 +90,27 @@ def test_stream_with_html_body_raises(fake_api):
     with pytest.raises(ProviderError) as err:
         provider.chat([{"role": "user", "content": "hi"}], on_delta=lambda c: None)
     assert "不是有效的流式数据" in str(err.value)
+
+
+def test_local_stream_refuses_redirect(fake_api):
+    """回归：本地模型地址不能跟随 30x，否则消息可能被带到云端。"""
+    FakeAPI.statuses["/chat/completions"] = 302
+    FakeAPI.locations["/chat/completions"] = "https://api.example.com/v1/chat/completions"
+    provider = OpenAICompatibleProvider({"base_url": fake_api, "model": "m"})
+    with pytest.raises(ProviderError) as err:
+        provider.chat([{"role": "user", "content": "hi"}], on_delta=lambda c: None)
+    assert "重定向" in str(err.value)
+
+
+def test_stream_flag_with_full_json_completion(fake_api):
+    """回归：网关忽略 stream:true、返回整份 JSON 时，不能显示「模型返回为空」。"""
+    set_response("/chat/completions",
+                 json.dumps({"choices": [{"message": {"content": "完整回答"}}]}))
+    provider = OpenAICompatibleProvider({"base_url": fake_api, "model": "m"})
+    chunks: list[str] = []
+    result = provider.chat([{"role": "user", "content": "hi"}], on_delta=chunks.append)
+    assert result == "完整回答"
+    assert chunks == ["完整回答"]
 
 
 def test_stream_with_empty_body_raises(fake_api):

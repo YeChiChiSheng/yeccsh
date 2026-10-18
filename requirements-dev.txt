@@ -3,3 +3,7 @@
 #   .venv\Scripts\python.exe -m pytest
 pytest==9.1.1
 pytest-qt==4.5.0
+# 代码检查：pre-commit 调它做 lint 修复（配置见 .pre-commit-config.yaml）
+ruff==0.17.1
+# 提交前钩子：`pre-commit install` 后每次 commit 自动跑上面的检查
+pre-commit==4.7.0

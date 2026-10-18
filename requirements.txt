@@ -14,4 +14,9 @@ python-pptx==1.0.2
 
 # Telegram 接入（可选）：走官方 MTProto 协议，需要 api_id/api_hash
 telethon==1.45.0
+# Telethon 1.45 的代理支持需要 python-socks（缺了它 proxy 参数会被忽略）
+python-socks==3.1.1
+# PySocks 仅作为旧版 Telethon 的兼容回退，保留不影响
 PySocks==1.7.1
+# Windows DPAPI：加密 Telegram 登录凭据（缺失时会退回明文存储并告警）
+pywin32==312

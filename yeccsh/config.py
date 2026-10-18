@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, secret_store
 from .services.clock import clock
 
 log = logging.getLogger(__name__)
@@ -86,6 +88,7 @@ DEFAULTS: dict[str, Any] = {
         "proxy": "",               # 例如 socks5://127.0.0.1:7897
         "sync_history": True,      # 启动监听时补同步最近历史
         "history_limit": 100,
+        "last_sync_at": "",        # 上次历史补同步的水位线（避免重复入库）
     },
     "providers": [],           # 大模型接入配置
     "skills": [
@@ -99,6 +102,18 @@ DEFAULTS: dict[str, Any] = {
     "wechat": {
         "enabled": False,
         "auto_download_docs": True,
+        # wxautox4 激活码套餐（密钥，落盘走 DPAPI 加密）
+        "activation_code": "",
+    },
+    "ui": {
+        # 首次运行向导是否已经走过（点「稍后配置」也算走过，避免每次启动都弹）
+        "onboarded": False,
+        # 微信授权提醒窗口是否已经展示过（只提醒一次，关闭不等于退出软件）
+        "wxauto_notice_shown": False,
+    },
+    "update": {
+        "repo": "",           # GitHub 仓库，如 owner/yeccsh；空 = 不检查
+        "check_on_start": False,  # 启动时检查（默认关，避免无谓联网）
     },
 }
 
@@ -106,10 +121,15 @@ DEFAULTS: dict[str, Any] = {
 class Config:
     def __init__(self, path: Path | None = None):
         self._path = Path(path) if path else paths.config_file()
+        # 锁必须先建：迁移明文密钥时会调用 save()，而 save() 要拿这把锁（RLock 可重入）
         self._lock = threading.RLock()
         self.load_error = ""
+        self._needs_sealing = False
+        self._undecryptable: dict[tuple[str, str], str] = {}
         self._data = self._load()
         self._ensure_skills()
+        if self._needs_sealing:
+            self._migrate_secrets()
 
     def _ensure_skills(self) -> None:
         """补齐默认技能项，并顺手清掉历史脏数据（非 dict 的元素）。"""
@@ -124,18 +144,189 @@ class Config:
     # ---- 载入 / 保存 -------------------------------------------------
     def _load(self) -> dict[str, Any]:
         data = json.loads(json.dumps(DEFAULTS))
+        self._needs_sealing = False
         if not self._path.exists():
             return data
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            # utf-8-sig：编辑器另存为「UTF-8 带 BOM」时不能把整份配置判成损坏
+            raw = self._path.read_text(encoding="utf-8-sig")
             loaded = json.loads(raw)
             if not isinstance(loaded, dict):
                 raise ValueError("配置根节点必须是 JSON 对象")
             self._merge(data, loaded)
+            self._validate(data)
+            # 盘上是密文，内存里必须是明文（调用方都按明文用）
+            self._needs_sealing = self._unseal_secrets(data)
         except Exception as exc:
             # 损坏的配置先改名留档（绝不静默覆盖用户数据），再回退默认值
+            data = json.loads(json.dumps(DEFAULTS))
+            self._needs_sealing = False
+            self._undecryptable.clear()
             self.load_error = self._quarantine(exc)
         return data
+
+    # ---- 敏感字段的加密 / 解密 -----------------------------------------
+    @staticmethod
+    def _secret_entries(data: dict) -> list[tuple[tuple[str, str], dict, str]]:
+        """列出所有敏感字段：`providers[].api_key`、`telegram.api_hash` 与
+        `wechat.activation_code`。
+
+        返回 (稳定标识, 所在字典, 键名)。标识用于把「解不开的密文」和条目对上；
+        用户改名/换 id 后就不再对应，按重新填写处理，不恢复旧密文。
+        """
+        entries: list[tuple[tuple[str, str], dict, str]] = []
+        for provider in data.get("providers") or []:
+            if not isinstance(provider, dict):
+                continue
+            ident = str(provider.get("id") or provider.get("name") or "")
+            entries.append((("provider", ident), provider, "api_key"))
+        telegram = data.get("telegram")
+        if isinstance(telegram, dict):
+            entries.append((("telegram", ""), telegram, "api_hash"))
+        wechat = data.get("wechat")
+        if isinstance(wechat, dict):
+            # 激活码套餐也算密钥：一样加密落盘，旧配置里的明文会自动迁移
+            entries.append((("wechat", ""), wechat, "activation_code"))
+        return entries
+
+    def _unseal_secrets(self, data: dict) -> bool:
+        """把盘上的密文换成明文，返回「是否有字段仍以明文落盘」（需要迁移）。
+
+        解不开的 `dpapi:` 密文（换了 Windows 用户/机器）不静默丢弃：内存里按空值
+        处理（该模型即视为未配置），原密文记下来，下次保存时原样写回盘上，
+        避免被一次无关的设置保存顺手抹掉。
+        """
+        pending = False
+        for ident, holder, key in self._secret_entries(data):
+            value = holder.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            if secret_store.needs_sealing(value):
+                pending = True
+            try:
+                holder[key] = secret_store.unseal(value)
+            except secret_store.SecretError as exc:
+                log.error("配置项 %s 无法解密（%s）：请在设置里重新填写", key, exc)
+                holder[key] = ""
+                self._undecryptable[ident] = value
+        return pending
+
+    def _sealed_payload(self) -> dict[str, Any]:
+        """深拷贝一份配置，把敏感字段换成密文（内存里的明文不受影响）。"""
+        payload = json.loads(json.dumps(self._data))
+        for ident, holder, key in self._secret_entries(payload):
+            value = holder.get(key)
+            if not isinstance(value, str):
+                continue
+            if value:
+                holder[key] = secret_store.seal(value)
+            elif ident in self._undecryptable:
+                # 内存是空值但盘上有解不开的密文：原样留着，别把用户密钥写丢
+                holder[key] = self._undecryptable[ident]
+        return payload
+
+    def _migrate_secrets(self) -> None:
+        """旧配置里的明文密钥就地加密；失败只告警（下次保存会再试），不阻断启动。"""
+        try:
+            self.save()
+            log.info("配置里的明文密钥已迁移为 DPAPI 密文")
+        except Exception as exc:
+            log.warning("迁移配置里的明文密钥失败（下次保存时再试）：%s", exc)
+
+    @staticmethod
+    def _validate(data: dict) -> None:
+        """校验已知结构的类型：类型错就不是「能用」的配置，直接判为损坏。
+
+        只校验 DEFAULTS 里已知的段与列表（未知的额外键原样放行，方便向前兼容），
+        这样 providers/sessions 之类被写成非列表时，不会再在 models/设置页里崩掉。
+
+        skills 是唯一的例外：历史上它的列表里混进过字符串元素（旧版本的脏数据），
+        这些元素在 skill_enabled/set_skill_enabled 里本来就被跳过。若因此把整份配置
+        判成损坏，用户会莫名其妙「设置全丢」，所以这里只就地过滤掉非法元素并告警。
+        """
+        for key, default in DEFAULTS.items():
+            value = data.get(key, default)
+            if isinstance(default, dict):
+                # 已知配置段必须是对象，否则 section() 会静默吞成默认值
+                if not isinstance(value, dict):
+                    raise ValueError(f"配置字段类型不正确：{key}")
+                # 段内标量（font_size / retention_months 等）逐个修正：
+                # "12pt"、null 这类型错误会让启动或设置页直接崩
+                Config._repair_scalars(value, default)
+            elif isinstance(default, list):
+                if not isinstance(value, list):
+                    raise ValueError(f"配置字段类型不正确：{key}")
+                if key == "skills":
+                    cleaned = [s for s in value if isinstance(s, dict)]
+                    if len(cleaned) != len(value):
+                        log.warning(
+                            "配置里的技能列表含 %d 条非法元素（应为对象），已丢弃",
+                            len(value) - len(cleaned),
+                        )
+                        data[key] = cleaned
+                elif any(not isinstance(i, dict) for i in value):
+                    # 其它已知列表必须是对象数组（元素是字符串等脏数据一律判损坏）
+                    raise ValueError(f"配置字段类型不正确：{key}")
+            else:
+                # 顶层标量（theme / font_family 等）
+                fixed = Config._coerce_scalar(value, default)
+                if type(fixed) is not type(value) or fixed != value:
+                    log.warning("配置字段 %s 的值 %r 类型不正确，已修正为 %r",
+                                key, value, fixed)
+                data[key] = fixed
+
+    @staticmethod
+    def _repair_scalars(section: dict, defaults: dict) -> None:
+        """把已知段里的标量修正成默认值的类型（无法转换就用默认值）。"""
+        for key, default in defaults.items():
+            if key not in section:
+                continue
+            value = section[key]
+            if isinstance(default, dict):
+                if not isinstance(value, dict):
+                    raise ValueError(f"配置字段类型不正确：{key}")
+                Config._repair_scalars(value, default)
+                continue
+            if isinstance(default, list):
+                continue  # 列表由外层校验/整体替换
+            fixed = Config._coerce_scalar(value, default)
+            if type(fixed) is not type(value) or fixed != value:
+                log.warning("配置字段 %s 的值 %r 类型不正确，已修正为 %r",
+                            key, value, fixed)
+            section[key] = fixed
+
+    @staticmethod
+    def _coerce_scalar(value: Any, default: Any) -> Any:
+        """按默认值的类型修正标量；无法安全转换时回落到默认值。"""
+        if isinstance(default, bool):
+            return value if isinstance(value, bool) else default
+        if isinstance(default, int):
+            if isinstance(value, bool):
+                return default
+            if isinstance(value, int):
+                return value
+            if isinstance(value, float):
+                return int(value) if value.is_integer() else default
+            if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+                try:
+                    return int(value.strip())
+                except ValueError:
+                    return default
+            return default
+        if isinstance(default, float):
+            if isinstance(value, bool):
+                return default
+            if isinstance(value, (int, float)):
+                return float(value)
+            if isinstance(value, str):
+                try:
+                    return float(value.strip())
+                except ValueError:
+                    return default
+            return default
+        if isinstance(default, str):
+            return value if isinstance(value, str) else default
+        return value
 
     def _quarantine(self, exc: Exception) -> str:
         stamp = clock.now().strftime("%Y%m%d_%H%M%S")
@@ -164,9 +355,22 @@ class Config:
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._data, f, ensure_ascii=False, indent=2)
-            tmp.replace(self._path)
+            # 写盘用的是「密钥已加密」的副本：.tmp 与 config.json 里都不会出现明文
+            payload = self._sealed_payload()
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    # 先落盘到磁盘再改名，断电时不会留下空文件或半截文件
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self._path)
+            except Exception:
+                # 写盘失败：删掉 .tmp，原 config.json 保持不动
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("清理临时配置文件失败：%s", tmp, exc_info=True)
+                raise
 
     # ---- 通用访问 -----------------------------------------------------
     @property
@@ -287,11 +491,13 @@ class Config:
             "contact": contact,
             "created_at": clock.now().isoformat(timespec="seconds"),
         }
-        self._data.setdefault("sessions", []).append(session)
-        self.save()
+        with self._lock:
+            self._data.setdefault("sessions", []).append(session)
+            self.save()
         return session
 
     def remove_session(self, session_id: str) -> None:
-        sessions = [s for s in self._data.get("sessions", []) if s.get("id") != session_id]
-        self._data["sessions"] = sessions
-        self.save()
+        with self._lock:
+            sessions = [s for s in self._data.get("sessions", []) if s.get("id") != session_id]
+            self._data["sessions"] = sessions
+            self.save()

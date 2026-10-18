@@ -68,13 +68,18 @@ class Clock:
             return self._mode
 
     # ---- 读取 ----------------------------------------------------------
+    def _now(self) -> datetime:
+        """当前系统时间。测试可替换它，避免用例依赖真实时钟（跨午夜会翻车）。"""
+        return datetime.now()
+
     def now(self) -> datetime:
         """当前时间。跟随系统时就是系统时间；网络模式下是校准后的时间。"""
         with self._lock:
             mode, offset = self._mode, self._offset
+        current = self._now()
         if mode == SOURCE_SYSTEM or not offset:
-            return datetime.now()
-        return datetime.now() + timedelta(seconds=offset)
+            return current
+        return current + timedelta(seconds=offset)
 
     def today(self) -> date:
         return self.now().date()
@@ -95,7 +100,7 @@ class Clock:
         """直接设置偏差（供测试与手动校准使用）。"""
         with self._lock:
             self._offset = float(seconds)
-            self._synced_at = datetime.now()
+            self._synced_at = self._now()
             self._source = source
             self._last_error = ""
 

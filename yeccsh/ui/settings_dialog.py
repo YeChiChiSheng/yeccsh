@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -32,15 +33,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import paths
+from .. import __version__, paths
 from ..config import Config
 from ..services.clock import clock, resync_system_time
 from ..services import fonts as font_service
+from ..services import diagnostics
 from ..services import models as model_service
+from ..services import wxauto_license
 from ..services.backup import BackupService, describe_error
 from ..services.models import ProviderError
+from ..services.update import UpdateChecker
 from .analysis_page import LocalAnalysisPage
 from .telegram_page import TelegramPage
+from .wxauto_notice import WxautoNoticeDialog
 from . import theme
 
 log = logging.getLogger(__name__)
@@ -95,11 +100,38 @@ class DisplayPage(QWidget):
         row2.addWidget(self.apply_font_btn)
         fg.addLayout(row2)
         layout.addWidget(font_group)
+
+        update_group = QGroupBox("更新")
+        ug = QVBoxLayout(update_group)
+        repo_row = QHBoxLayout()
+        repo_row.addWidget(QLabel("GitHub 仓库："))
+        self.repo_edit = QLineEdit()
+        self.repo_edit.setPlaceholderText("owner/repo")
+        self.repo_edit.setToolTip(
+            "填 GitHub 仓库后，检查更新会读取它最新的正式 Release（只访问 GitHub API）"
+        )
+        self.check_btn = QPushButton("检查更新")
+        repo_row.addWidget(self.repo_edit, 1)
+        repo_row.addWidget(self.check_btn)
+        ug.addLayout(repo_row)
+        self.check_on_start = QCheckBox("启动时检查更新（只访问 GitHub API）")
+        ug.addWidget(self.check_on_start)
+        self.status_label = QLabel()
+        self.status_label.setObjectName("hint")
+        self.status_label.setWordWrap(True)
+        ug.addWidget(self.status_label)
+        layout.addWidget(update_group)
         layout.addStretch(1)
+
+        self._update_checker = UpdateChecker(self)
+        self._update_checker.finished.connect(self._on_update_result)
 
         self.dark_rb.toggled.connect(self._on_theme_toggled)
         self.light_rb.toggled.connect(self._on_theme_toggled)
         self.apply_font_btn.clicked.connect(self._apply_font)
+        self.check_btn.clicked.connect(self._check_update)
+        self.repo_edit.editingFinished.connect(self._on_repo_changed)
+        self.check_on_start.toggled.connect(self._on_check_on_start)
         self.load()
 
     def _update_font_btn(self) -> None:
@@ -131,6 +163,10 @@ class DisplayPage(QWidget):
         self._pending_family = self.config.get("font_family") or "Microsoft YaHei"
         self._update_font_btn()
         self.size_spin.setValue(int(self.config.get("font_size") or 10))
+        update_cfg = self.config.section("update")
+        self.repo_edit.setText(str(update_cfg.get("repo") or ""))
+        self.check_on_start.setChecked(bool(update_cfg.get("check_on_start", False)))
+        self.status_label.setText(f"当前版本 {__version__}")
 
     def _apply_theme_now(self) -> None:
         name = "light" if self.light_rb.isChecked() else "dark"
@@ -151,13 +187,86 @@ class DisplayPage(QWidget):
         self.config.save()
         theme.apply_theme(self.app, self.config.get("theme"), fam, size)
 
+    # ---- 检查更新 -------------------------------------------------------
+    def _save_update_cfg(self, **kw) -> None:
+        self.config.update_section("update", **kw)
+        self.config.save()
+
+    def hideEvent(self, event) -> None:
+        """页面被隐藏（切页/关窗口）时兜底保存仓库名：编辑框有焦点时
+        editingFinished 一般会发，但用户直接关窗口时不一定。"""
+        super().hideEvent(event)
+        if not hasattr(self, "repo_edit"):
+            return  # 构造过程中就被隐藏（极早期），控件还没建好
+        repo = self.repo_edit.text().strip()
+        if repo != str(self.config.section("update").get("repo") or ""):
+            self._save_update_cfg(repo=repo)
+
+    def _on_repo_changed(self) -> None:
+        self._save_update_cfg(repo=self.repo_edit.text().strip())
+
+    def _on_check_on_start(self, checked: bool) -> None:
+        self._save_update_cfg(check_on_start=checked)
+
+    def _check_update(self) -> None:
+        repo = self.repo_edit.text().strip()
+        self._save_update_cfg(repo=repo)
+        self.check_btn.setEnabled(False)
+        self.status_label.setText("正在检查…")
+        if not self._update_checker.check_async(__version__, repo):
+            # 已有一次检查在跑（连点了按钮），保持按钮可用，等那次结果回来
+            self.check_btn.setEnabled(True)
+            self.status_label.setText("正在检查中，请稍候…")
+
+    def _on_update_result(self, result: dict) -> None:
+        """后台线程的检查结果回到界面线程（信号已排队，这里不再碰网络）。"""
+        try:
+            self.check_btn.setEnabled(True)
+            if not isinstance(result, dict):
+                self.status_label.setText("检查更新失败：返回数据格式不正确")
+                return
+            error = str(result.get("error") or "")
+            if error:
+                self.status_label.setText(error)
+                return
+            current = str(result.get("current") or __version__)
+            if result.get("available"):
+                latest = str(result.get("latest") or "")
+                self.status_label.setText(f"发现新版本 {latest}（当前 {current}）")
+                self._notify_new_version(latest, current, str(result.get("url") or ""))
+                return
+            self.status_label.setText(f"已是最新版本 {current}")
+        except RuntimeError:
+            log.debug("设置页已销毁，更新检查结果不再回传")
+
+    def _notify_new_version(self, latest: str, current: str, url: str) -> None:
+        """弹窗告知新版本；正文里的下载地址可选中复制，不自动打开浏览器。"""
+        text = f"发现新版本 {latest}（当前 {current}）。"
+        if url:
+            text += f"\n\n下载地址（可选中复制）：\n{url}"
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Information)
+        box.setText(text)
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.setStandardButtons(QMessageBox.Ok)
+        box.exec()
+
 
 class DataPage(QWidget):
-    """备份 / 恢复 / 保留时长 / 备份位置 / 存储位置 / 隐私 / Markdown 导出。"""
+    """备份 / 恢复 / 保留时长 / 备份位置 / 存储位置 / 隐私 / 微信授权 / 导出（含诊断包）。"""
+
+    _clock_job_done = Signal(dict)
+    # 授权检测与激活都在后台线程做（import wxautox4 会初始化 UI 自动化），结果经信号回界面线程
+    _license_check_done = Signal(str)
+    _license_activate_done = Signal(bool, str)
 
     def __init__(self, config: Config, backup: BackupService, messages=None,
                  on_data_changed=None):
         super().__init__()
+        self._clock_job_done.connect(self._on_clock_job_done)
+        self._license_check_done.connect(self._on_license_check_done)
+        self._license_activate_done.connect(self._on_license_activate_done)
         self.config = config
         self.backup = backup
         self.messages = messages
@@ -219,6 +328,47 @@ class DataPage(QWidget):
         pg.addWidget(self.export_msgs_cb)
         layout.addWidget(privacy_group)
 
+        wechat_group = QGroupBox("微信授权（wxautox4 Plus）")
+        wg = QVBoxLayout(wechat_group)
+        wechat_hint = QLabel(
+            "发行版不内置 wxauto4/wxautox4。请先安装并登录微信 PC 版，"
+            "再到 wxauto.org 购买激活码套餐。"
+        )
+        wechat_hint.setObjectName("hint")
+        wechat_hint.setWordWrap(True)
+        wg.addWidget(wechat_hint)
+
+        license_row = QHBoxLayout()
+        self.activation_edit = QLineEdit()
+        self.activation_edit.setEchoMode(QLineEdit.Password)
+        self.activation_edit.setPlaceholderText("粘贴激活码套餐")
+        self.activation_edit.setToolTip("激活码套餐属于密钥，只会以 DPAPI 加密形式保存在本机")
+        self.activation_save_btn = QPushButton("保存并激活")
+        self.license_notice_btn = QPushButton("查看授权说明")
+        license_row.addWidget(self.activation_edit, 1)
+        license_row.addWidget(self.activation_save_btn)
+        license_row.addWidget(self.license_notice_btn)
+        wg.addLayout(license_row)
+
+        self.license_status_label = QLabel("正在检测授权状态…")
+        self.license_status_label.setObjectName("hint")
+        self.license_status_label.setWordWrap(True)
+        wg.addWidget(self.license_status_label)
+        layout.addWidget(wechat_group)
+
+        diag_group = QGroupBox("反馈问题")
+        dg = QHBoxLayout(diag_group)
+        self.diagnostics_btn = QPushButton("导出诊断包…")
+        self.diagnostics_btn.setToolTip(
+            "把环境信息、脱敏后的配置与脱敏后的日志打包成一个 zip，方便发给开发者定位问题"
+        )
+        diag_hint = QLabel("日志与脱敏配置，不含聊天记录/知识库/密钥")
+        diag_hint.setObjectName("hint")
+        diag_hint.setWordWrap(True)
+        dg.addWidget(self.diagnostics_btn)
+        dg.addWidget(diag_hint, 1)
+        layout.addWidget(diag_group)
+
         clock_group = QGroupBox("时间校准")
         cg = QVBoxLayout(clock_group)
         self.clock_status_label = QLabel("尚未校准")
@@ -268,6 +418,7 @@ class DataPage(QWidget):
         self.backup_btn.clicked.connect(self._do_backup)
         self.restore_btn.clicked.connect(self._do_restore)
         self.export_btn.clicked.connect(self._do_export)
+        self.diagnostics_btn.clicked.connect(self._do_export_diagnostics)
         self.dir_btn.clicked.connect(self._choose_dir)
         self.storage_btn.clicked.connect(self._choose_storage)
         self.refresh_list_btn.clicked.connect(self._refresh_list)
@@ -284,7 +435,10 @@ class DataPage(QWidget):
         self.clock_threshold_spin.valueChanged.connect(self._on_clock_threshold)
         self.clock_sync_btn.clicked.connect(self._do_clock_sync)
         self.clock_fix_btn.clicked.connect(self._do_fix_system_time)
+        self.activation_save_btn.clicked.connect(self._do_activate)
+        self.license_notice_btn.clicked.connect(self._show_license_notice)
         self.load()
+        self._start_license_check()
 
     def _update_backup_cfg(self, **kw) -> None:
         self.config.update_section("backup", **kw)
@@ -303,6 +457,7 @@ class DataPage(QWidget):
         self._refresh_storage_hint()
         self._refresh_list()
         self._load_clock_settings()
+        self._load_license_settings()
 
     def _on_include_knowledge(self, checked: bool) -> None:
         self._update_backup_cfg(include_knowledge=checked)
@@ -362,19 +517,25 @@ class DataPage(QWidget):
         self._update_clock_cfg(notice_threshold=value)
 
     def _do_clock_sync(self) -> None:
+        """网络校准最长 10 秒：放后台线程，界面不冻结。"""
         self.clock_sync_btn.setEnabled(False)
+        self.clock_status_label.setText("正在读取网络标准时间…")
+        threading.Thread(target=self._clock_sync_worker, name="clock-sync-ui",
+                         daemon=True).start()
+
+    def _clock_sync_worker(self) -> None:
         try:
             ok = clock.sync()
-        finally:
-            self.clock_sync_btn.setEnabled(True)
-        self._refresh_clock_status()
-        if ok:
-            QMessageBox.information(self, "校准完成", clock.status()["offset_text"])
-        else:
-            QMessageBox.warning(
-                self, "校准失败",
-                f"没能取到网络时间，继续使用本机时间。\n{clock.last_error()}"
-            )
+            status = clock.status()
+            payload = {"kind": "sync", "ok": ok,
+                       "offset": status["offset_text"],
+                       "error": clock.last_error()}
+        except Exception as exc:
+            payload = {"kind": "sync", "ok": False, "error": str(exc)}
+        try:
+            self._clock_job_done.emit(payload)
+        except RuntimeError:
+            log.debug("设置页已销毁，时间校准结果不再回传")
 
     def _do_fix_system_time(self) -> None:
         confirm = QMessageBox.question(
@@ -384,14 +545,135 @@ class DataPage(QWidget):
         )
         if confirm != QMessageBox.Yes:
             return
-        ok, message = resync_system_time()
-        if ok:
-            clock.reset()
-            clock.sync()
-            self._refresh_clock_status()
-            QMessageBox.information(self, "系统时钟已同步", message)
+        self.clock_fix_btn.setEnabled(False)
+        self.clock_status_label.setText("正在同步系统时钟（最长 30 秒）…")
+        threading.Thread(target=self._clock_fix_worker, name="clock-fix-ui",
+                         daemon=True).start()
+
+    def _clock_fix_worker(self) -> None:
+        try:
+            ok, message = resync_system_time()
+            if ok:
+                # 系统时钟已改：清掉偏移，再按新的系统时间校准一次
+                clock.reset()
+                clock.sync()
+            payload = {"kind": "fix", "ok": ok, "message": message}
+        except Exception as exc:
+            payload = {"kind": "fix", "ok": False, "message": str(exc)}
+        try:
+            self._clock_job_done.emit(payload)
+        except RuntimeError:
+            log.debug("设置页已销毁，系统时钟同步结果不再回传")
+
+    def _on_clock_job_done(self, payload: dict) -> None:
+        self.clock_sync_btn.setEnabled(True)
+        self.clock_fix_btn.setEnabled(True)
+        self._refresh_clock_status()
+        if payload.get("kind") == "sync":
+            if payload.get("ok"):
+                QMessageBox.information(self, "校准完成", payload.get("offset") or "")
+            else:
+                QMessageBox.warning(
+                    self, "校准失败",
+                    f"没能取到网络时间，继续使用本机时间。\n{payload.get('error') or ''}")
+            return
+        if payload.get("ok"):
+            QMessageBox.information(self, "系统时钟已同步",
+                                    payload.get("message") or "")
         else:
-            QMessageBox.warning(self, "同步失败", message)
+            QMessageBox.warning(self, "同步失败", payload.get("message") or "")
+
+    # ---- 微信授权（wxautox4 激活码套餐） ---------------------------------
+    def _load_license_settings(self) -> None:
+        self.activation_edit.setText(wxauto_license.activation_code(self.config))
+
+    def _start_license_check(self) -> None:
+        """后台探测授权状态：CLI 子进程可能慢，绝不能在界面线程同步跑。"""
+        self.license_status_label.setText("正在检测授权状态…")
+        threading.Thread(target=self._license_check_worker, name="wxauto-license-check",
+                         daemon=True).start()
+
+    def _license_check_worker(self) -> None:
+        try:
+            ok, message = wxauto_license.check_activation()
+        except Exception as exc:
+            ok, message = False, f"检测失败（{exc}）"
+        detail = message or ("已激活" if ok else "未激活")
+        # 成功与失败都按「授权状态：<原因>」展示，避免把「无法检测」误报成「未激活」
+        try:
+            self._license_check_done.emit(f"授权状态：{detail}")
+        except RuntimeError:
+            log.debug("设置页已销毁，微信授权状态不再回填")
+
+    def _on_license_check_done(self, text: str) -> None:
+        try:
+            self.license_status_label.setText(text)
+        except RuntimeError:
+            log.debug("设置页已销毁，微信授权状态不再回填")
+
+    def _do_activate(self) -> None:
+        """先保存激活码（落盘加密），再在后台线程尝试激活；激活本身不影响保存。"""
+        code = self.activation_edit.text().strip()
+        if not code:
+            QMessageBox.information(self, "提示", "请先粘贴激活码套餐。")
+            return
+        try:
+            self.config.update_section("wechat", activation_code=code)
+            self.config.save()
+        except Exception as exc:
+            log.warning("保存微信激活码失败：%s", exc)
+            QMessageBox.warning(self, "保存失败", f"激活码没能保存：\n{exc}")
+            return
+        self.activation_save_btn.setEnabled(False)
+        self.license_notice_btn.setEnabled(False)
+        self.license_status_label.setText("正在激活…")
+        threading.Thread(target=self._license_activate_worker, args=(code,),
+                         name="wxauto-license-activate", daemon=True).start()
+
+    def _license_activate_worker(self, code: str) -> None:
+        try:
+            ok, message = wxauto_license.activate(code)
+        except Exception as exc:
+            ok, message = False, f"激活失败（{exc}）"
+        try:
+            self._license_activate_done.emit(bool(ok), str(message))
+        except RuntimeError:
+            log.debug("设置页已销毁，微信激活结果不再回传")
+
+    def _on_license_activate_done(self, ok: bool, message: str) -> None:
+        try:
+            self.activation_save_btn.setEnabled(True)
+            self.license_notice_btn.setEnabled(True)
+            if ok:
+                self.license_status_label.setText("激活成功，重启软件后生效")
+                if self._ask_restart(message):
+                    wxauto_license.restart_application()
+                return
+            self.license_status_label.setText(f"激活未完成 · {message}")
+            QMessageBox.warning(
+                self, "激活未完成",
+                f"{message}\n\n激活码已保存，可稍后重启软件或再点一次「保存并激活」重试。"
+            )
+        except RuntimeError:
+            log.debug("设置页已销毁，微信激活结果不再回调")
+
+    def _ask_restart(self, message: str = "") -> bool:
+        """激活成功后问要不要立刻重启；返回是否选择「立即重启」。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("激活成功")
+        box.setIcon(QMessageBox.Information)
+        box.setText("激活成功，请重启软件生效。")
+        if message:
+            box.setInformativeText(message[:300])
+        restart_btn = box.addButton("立即重启", QMessageBox.AcceptRole)
+        later_btn = box.addButton("稍后", QMessageBox.RejectRole)
+        box.setDefaultButton(later_btn)
+        box.exec()
+        return box.clickedButton() is restart_btn
+
+    def _show_license_notice(self) -> None:
+        """「查看授权说明」：不管是否已提醒过，用户主动点就再展示一次。"""
+        WxautoNoticeDialog(self.config, self).exec()
 
     def _refresh_storage_hint(self) -> None:
         if paths.storage_fallback():
@@ -487,6 +769,39 @@ class DataPage(QWidget):
         except Exception as exc:
             log.exception("导出失败")
             QMessageBox.critical(self, "导出失败", describe_error(exc))
+
+    def _do_export_diagnostics(self) -> None:
+        """导出诊断包：只含脱敏后的环境/配置/日志，同步写（日志不大，几十秒内）。"""
+        default = str(Path.home() / f"yeccsh-diagnostics-{datetime.now():%Y%m%d}.zip")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出诊断包", default, "Zip 压缩包 (*.zip)"
+        )
+        if not path:
+            return
+        try:
+            total = diagnostics.total_log_bytes()
+        except Exception:  # 统计只是提示用，失败就不提示
+            log.debug("统计日志大小失败", exc_info=True)
+            total = 0
+        if total > diagnostics.WARN_LOG_BYTES:
+            confirm = QMessageBox.question(
+                self, "日志较大",
+                f"日志共约 {total / 1024 / 1024:.0f} MB，导出需要一点时间。\n是否继续？"
+            )
+            if confirm != QMessageBox.Yes:
+                return
+        try:
+            result = diagnostics.export_bundle(path, self.config)
+        except Exception as exc:
+            log.exception("导出诊断包失败")
+            QMessageBox.critical(self, "导出诊断包失败", describe_error(exc))
+            return
+        QMessageBox.information(
+            self, "诊断包已导出",
+            f"已导出到：\n{result['path']}\n\n"
+            f"包含 {result['files']} 个文件（日志与脱敏配置，不含聊天记录/知识库/密钥）。\n"
+            "可把这个 zip 发给开发者定位问题。"
+        )
 
     def _choose_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -840,9 +1155,13 @@ class SkillsPage(QWidget):
 class StatusPage(QWidget):
     """工作台状态概览。"""
 
+    _count_ready = Signal(str)
+
     def __init__(self, config: Config, backup: BackupService, wechat,
                  knowledge, scheduler, messages, current_project: str):
         super().__init__()
+        self._counting = False
+        self._count_ready.connect(self._on_count_ready)
         self.config = config
         self.backup = backup
         self.wechat = wechat
@@ -919,15 +1238,19 @@ class StatusPage(QWidget):
                 f"{cfg.get('name') or cfg.get('model')} · {stream} · 历史 {history} 轮"
             )
 
-        wstat = self.wechat.status()
-        if not wstat.get("installed"):
-            s["wechat"].setText("未安装 wxauto")
-        elif wstat.get("last_error"):
-            s["wechat"].setText(f"异常：{wstat['last_error']}")
+        if not self.wechat.installed_checked():
+            # wxauto 的导入会初始化 UIA，可能卡很久：不能在设置界面同步探测
+            s["wechat"].setText("检测中…（后台探测 wxauto，稍后刷新）")
         else:
-            state = "监听中" if self.wechat.listening else "未启动"
-            last = (wstat.get("last_message_at") or "").replace("T", " ")
-            s["wechat"].setText(f"已安装 · {state}" + (f" · 最近消息 {last}" if last else ""))
+            wstat = self.wechat.status()
+            if not wstat.get("installed"):
+                s["wechat"].setText("未安装 wxauto")
+            elif wstat.get("last_error"):
+                s["wechat"].setText(f"异常：{wstat['last_error']}")
+            else:
+                state = "监听中" if self.wechat.listening else "未启动"
+                last = (wstat.get("last_message_at") or "").replace("T", " ")
+                s["wechat"].setText(f"已安装 · {state}" + (f" · 最近消息 {last}" if last else ""))
 
         enabled = [x.get("name", x.get("id"))
                    for x in (self.config.get("skills") or []) if x.get("enabled")]
@@ -939,7 +1262,19 @@ class StatusPage(QWidget):
             + (f"，未索引 {stats['missing']} 份" if stats["missing"] else "")
             + "）"
         )
-        s["messages"].setText(f"{self.messages.total_count()} 条")
+        if self.messages is None:
+            s["messages"].setText("—")
+        else:
+            cached = self.messages.cached_total_count()
+            if cached is None:
+                # 首次统计要扫整份 JSONL：后台算，别让设置窗口卡住
+                s["messages"].setText("统计中…")
+                if not self._counting:
+                    self._counting = True
+                    threading.Thread(target=self._count_worker, name="msg-count",
+                                     daemon=True).start()
+            else:
+                s["messages"].setText(f"{cached} 条")
 
         runs = self.scheduler.next_run_times()
         scheduled = [k for k in runs if k != "catch_up"]
@@ -949,6 +1284,24 @@ class StatusPage(QWidget):
         s["next_run"].setText(
             f"补做检查：{runs.get('catch_up', '未排定')}" if "catch_up" in runs else "—"
         )
+
+    def _count_worker(self) -> None:
+        try:
+            total = self.messages.total_count()
+            text = f"{total} 条"
+        except Exception as exc:
+            log.warning("统计消息条数失败：%s", exc)
+            text = "统计失败"
+        try:
+            self._count_ready.emit(text)
+        except RuntimeError:
+            log.debug("设置页已销毁，消息条数不再回填")
+
+    def _on_count_ready(self, text: str) -> None:
+        self._counting = False
+        label = self.labels.get("messages")
+        if label is not None:
+            label.setText(text)
 
 
 class SettingsDialog(QDialog):

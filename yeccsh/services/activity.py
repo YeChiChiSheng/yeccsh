@@ -12,7 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -24,8 +26,12 @@ log = logging.getLogger(__name__)
 
 # 单个 activity.jsonl 达到该大小后触发归档
 _ARCHIVE_THRESHOLD = 8 * 1024 * 1024
+# 轮转出来的文件前缀：归档线程按顺序处理它们
+_ROTATE_PREFIX = "activity.rotating-"
 _write_lock = threading.RLock()
 _archive_lock = threading.RLock()
+_archiver_start_lock = threading.Lock()
+_archiver_thread: threading.Thread | None = None
 
 
 def log_activity(project_id: str, category: str, content: str, extra: dict | None = None) -> dict:
@@ -45,8 +51,9 @@ def log_activity(project_id: str, category: str, content: str, extra: dict | Non
         except OSError as exc:
             log.error("活动日志写入失败：%s", exc)
             return entry
-    # 归档放在写锁之外：它可能要读写几十万行，不能让后面的写入排队等着
-    _maybe_archive(path)
+    # 归档放在写锁之外：它可能要读写几十万行，不能让后面的写入排队等着；
+    # 真正的处理在后台线程里做，避免微信消息触发的归档卡住界面线程。
+    _maybe_archive(path, wait=False)
     return entry
 
 
@@ -59,7 +66,7 @@ def _existing_keys(target: Path) -> set[str]:
     if not target.exists():
         return keys
     try:
-        with open(target, "r", encoding="utf-8") as f:
+        with open(target, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if line:
@@ -69,52 +76,121 @@ def _existing_keys(target: Path) -> set[str]:
     return keys
 
 
-def _maybe_archive(path: Path) -> None:
-    """超过阈值时，把当前文件内容按月归档（去重）并清空当前文件。"""
+def _rotating_files() -> list[Path]:
+    data_dir = paths.activity_file().parent
+    try:
+        return sorted(data_dir.glob(f"{_ROTATE_PREFIX}*.jsonl"))
+    except OSError:
+        return []
+
+
+def _maybe_archive(path: Path, wait: bool = True) -> None:
+    """超过阈值时先把当前文件原子改名成 rotating 文件，再交给归档线程处理。
+
+    原子改名发生在 `_write_lock` + `_archive_lock` 里，只持续一瞬间：
+    - 其它线程之后的 append 会写进新创建的 activity.jsonl，不会在「读后替换」
+      的窗口里丢失；
+    - 读取方持有 `_archive_lock`，看到的要么是改名前的文件，要么是改名后的
+      新文件 + rotating 文件（read_activities 会把两者都读上）。
+    wait=True 供测试与需要立即完成的调用方使用；log_activity 用 wait=False。
+    """
     try:
         if not path.exists() or path.stat().st_size < _ARCHIVE_THRESHOLD:
             return
     except OSError:
         return
+    rotated: Path | None = None
+    # 加锁顺序固定为 _archive_lock -> _write_lock，与 _process_rotated 一致，
+    # 避免与归档线程互相等待
     with _archive_lock:
-        try:
-            if not path.exists() or path.stat().st_size < _ARCHIVE_THRESHOLD:
+        with _write_lock:
+            try:
+                if not path.exists() or path.stat().st_size < _ARCHIVE_THRESHOLD:
+                    return
+                rotated = path.with_name(
+                    f"{_ROTATE_PREFIX}{os.getpid()}-{time.time_ns()}.jsonl")
+                os.replace(path, rotated)
+                # 立即建好空文件：避免 append/读取方在改名与下次写入之间
+                # 找不到 activity.jsonl
+                path.touch()
+            except OSError as exc:
+                log.warning("活动日志轮转失败：%s", exc)
                 return
-            buckets: dict[str, list[str]] = {}
-            keep: list[str] = []
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.rstrip("\n")
-                    if not line.strip():
-                        continue
-                    month = _month_of(line)
-                    if month is None:
-                        keep.append(line)
-                    else:
-                        buckets.setdefault(month, []).append(line)
+    if rotated is not None:
+        if wait:
+            flush_archives()
+        else:
+            _ensure_archiver()
 
-            archive_dir = paths.activity_archive_dir()
-            written = 0
-            for month, lines in buckets.items():
-                target = archive_dir / f"activity-{month}.jsonl"
-                seen = _existing_keys(target)
-                fresh = [line for line in lines if _line_key(line) not in seen]
-                if not fresh:
-                    continue
-                with open(target, "a", encoding="utf-8") as f:
-                    f.write("\n".join(fresh) + "\n")
-                written += len(fresh)
 
-            # 归档已落盘（去重过的）之后再清空当前文件；两步之间崩溃只会造成重复写入，
-            # 而重复写入会被上面的去重吃掉，因此整个归档是幂等的。
-            tmp = path.with_name(f"{path.name}.tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                if keep:
-                    f.write("\n".join(keep) + "\n")
-            tmp.replace(path)
-            log.info("活动日志已归档 %d 条（%d 个月份）", written, len(buckets))
-        except Exception as exc:
-            log.warning("活动日志归档失败：%s", exc)
+def _ensure_archiver() -> None:
+    global _archiver_thread
+    with _archiver_start_lock:
+        if _archiver_thread is not None and _archiver_thread.is_alive():
+            return
+        thread = threading.Thread(target=_archive_worker, name="activity-archive",
+                                  daemon=True)
+        _archiver_thread = thread
+        thread.start()
+
+
+def flush_archives(timeout: float = 30.0) -> None:
+    """等待所有轮转文件归档完成（测试与「立即读取」场景使用）。"""
+    _ensure_archiver()
+    thread = _archiver_thread
+    if thread is not None:
+        thread.join(timeout)
+
+
+def _archive_worker() -> None:
+    """把 rotating 文件逐个月份归档；处理失败则保留文件，下次再试。"""
+    while True:
+        with _archive_lock:
+            files = _rotating_files()
+            if not files:
+                return
+            for rotated in files:
+                try:
+                    _process_rotated(rotated)
+                except Exception as exc:
+                    log.warning("活动日志归档失败（%s）：%s", rotated.name, exc)
+                    return
+
+
+def _process_rotated(rotated: Path) -> None:
+    buckets: dict[str, list[str]] = {}
+    keep: list[str] = []
+    with open(rotated, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            month = _month_of(line)
+            if month is None:
+                keep.append(line)
+            else:
+                buckets.setdefault(month, []).append(line)
+
+    archive_dir = paths.activity_archive_dir()
+    written = 0
+    for month, lines in buckets.items():
+        target = archive_dir / f"activity-{month}.jsonl"
+        seen = _existing_keys(target)
+        fresh = [line for line in lines if _line_key(line) not in seen]
+        if not fresh:
+            continue
+        with open(target, "a", encoding="utf-8") as f:
+            f.write("\n".join(fresh) + "\n")
+        written += len(fresh)
+
+    # 无法解析的行原样留在当前文件里（绝不能因为归档丢掉数据）。
+    # 用 append 而不是整文件替换：归档期间新写入的记录不能被覆盖。
+    if keep:
+        with _write_lock:
+            with open(paths.activity_file(), "a", encoding="utf-8") as f:
+                f.write("\n".join(keep) + "\n")
+    rotated.unlink(missing_ok=True)
+    log.info("活动日志已归档 %d 条（%d 个月份）", written, len(buckets))
 
 
 def _month_of(line: str) -> str | None:
@@ -129,7 +205,7 @@ def _iter_file(path: Path, since: str | None, until: str | None) -> Iterable[dic
     if not path.exists():
         return
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -167,6 +243,9 @@ def read_activities(since: str | None = None, until: str | None = None,
                 if until and month > until[:7]:
                     continue
                 paths_to_read.append(p)
+        # 正在归档（已轮转、还没处理完）的文件也要读上，否则这段时间里
+        # 的日报/摘要会漏掉刚写入的记录
+        paths_to_read.extend(_rotating_files())
         paths_to_read.append(paths.activity_file())
 
         entries: list[dict[str, Any]] = []

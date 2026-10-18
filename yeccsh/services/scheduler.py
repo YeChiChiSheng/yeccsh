@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import logging
+import sys
+import threading
 from datetime import date, datetime, time, timedelta
 
+from apscheduler.executors.base import BaseExecutor, run_job
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
@@ -17,6 +20,29 @@ from .backup import BackupService
 from .clock import clock
 
 log = logging.getLogger(__name__)
+
+
+class DaemonThreadExecutor(BaseExecutor):
+    """每个任务一个 daemon 线程。
+
+    APScheduler 自带的线程池用的是非 daemon 线程：退出时只要还有一个模型请求
+    在跑（最长 300 秒），Python 就会一直等它，进程看起来「关了又没关」。
+    这里用 daemon 线程，退出时直接结束，未完成的任务下次启动会靠补做机制补上。
+    """
+
+    def _do_submit_job(self, job, run_times) -> None:
+        def target() -> None:
+            try:
+                events = run_job(job, job._jobstore_alias, run_times,
+                                 self._logger.name)
+            except BaseException:
+                exc, tb = sys.exc_info()[1:]
+                self._run_job_error(job.id, exc, tb)
+            else:
+                self._run_job_success(job.id, events)
+
+        threading.Thread(target=target, daemon=True,
+                         name=f"job-{job.id}").start()
 
 # 由技能开关控制的 job id
 JOB_IDS = ("daily_log", "auto_backup", "weekly_summary", "monthly_summary")
@@ -39,8 +65,11 @@ class TaskScheduler:
     def __init__(self, config):
         self.config = config
         self._scheduler = BackgroundScheduler(
-            job_defaults={"misfire_grace_time": 3600, "coalesce": True, "max_instances": 1}
+            executors={"default": DaemonThreadExecutor()},
+            job_defaults={"misfire_grace_time": 3600, "coalesce": True, "max_instances": 1},
         )
+        # 同一类任务（补做与 cron 是不同 job）不能并发跑
+        self._locks: dict[str, threading.Lock] = {}
 
     # ---- 生命周期 --------------------------------------------------------
     def start(self) -> None:
@@ -52,6 +81,17 @@ class TaskScheduler:
     def shutdown(self) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
+
+    def _run_locked(self, key: str, func, *args) -> None:
+        """同一个任务正在跑时跳过重复执行（启动补做 vs 18:00 cron）。"""
+        lock = self._locks.setdefault(key, threading.Lock())
+        if not lock.acquire(blocking=False):
+            log.info("任务 %s 正在运行，跳过本次重复执行", key)
+            return
+        try:
+            func(*args)
+        finally:
+            lock.release()
 
     @property
     def running(self) -> bool:
@@ -125,7 +165,8 @@ class TaskScheduler:
                 if not summarize.output_path("monthly", last_month_end).exists():
                     log.info("补做上个月总结：%s", last_month_end.strftime("%Y-%m"))
                     self._monthly(last_month_end)
-                elif now.date() == _month_end(now) and now.hour >= 19:
+                # 用独立的 if：上月与本月都可能缺失，不能因为补了上月就跳过本月
+                if now.date() == _month_end(now) and now.hour >= 19:
                     if not summarize.output_path("monthly", now).exists():
                         log.info("补做本月总结：%s", now.strftime("%Y-%m"))
                         self._monthly(now)
@@ -179,6 +220,9 @@ class TaskScheduler:
 
     # ---- 任务体 ----------------------------------------------------------
     def _daily(self) -> None:
+        self._run_locked("daily_log", self._daily_body)
+
+    def _daily_body(self) -> None:
         try:
             summarize.daily_log(self.config.get("projects", []))
         except Exception:
@@ -210,6 +254,9 @@ class TaskScheduler:
             log.exception("本地消息分析异常")
 
     def _auto_backup(self) -> None:
+        self._run_locked("auto_backup", self._auto_backup_body)
+
+    def _auto_backup_body(self) -> None:
         try:
             backup = BackupService(self.config)
             cfg = self.config.section("backup")
@@ -222,12 +269,18 @@ class TaskScheduler:
             log.exception("自动备份失败")
 
     def _weekly(self, reference: datetime | None = None) -> None:
+        self._run_locked("weekly_summary", self._weekly_body, reference)
+
+    def _weekly_body(self, reference: datetime | None = None) -> None:
         try:
             summarize.weekly_summary(self.config.get("projects", []), reference)
         except Exception:
             log.exception("每周总结生成失败")
 
     def _monthly(self, reference: datetime | None = None) -> None:
+        self._run_locked("monthly_summary", self._monthly_body, reference)
+
+    def _monthly_body(self, reference: datetime | None = None) -> None:
         try:
             summarize.monthly_summary(self.config.get("projects", []), reference)
         except Exception:

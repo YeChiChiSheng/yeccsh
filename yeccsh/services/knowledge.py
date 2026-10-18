@@ -31,6 +31,15 @@ _MAX_PATH_LENGTH = 240
 # 清单读-改-写全程串行；微信轮询线程与 UI 线程都会入库
 _manifest_lock = threading.RLock()
 
+# 清单条目的 id 只允许 uuid4().hex[:8] 这种形式。manifest.json 是纯文本，
+# 可能被手工编辑或被其它程序篡改，拼路径前一律先校验，避免拼出知识库之外的路径。
+_ID_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
+
+
+def _valid_id(doc_id) -> bool:
+    """id 是否合规（8 位十六进制）。"""
+    return isinstance(doc_id, str) and _ID_RE.match(doc_id) is not None
+
 
 class _TextCache:
     """带锁的 LRU 文本缓存（检索线程与 UI 线程都会碰）。"""
@@ -181,12 +190,12 @@ class KnowledgeService:
         with _manifest_lock:
             manifest = self._load_manifest()
             for d in manifest:
-                if not d.get("id"):
+                if not _valid_id(d.get("id")):
                     d["id"] = uuid.uuid4().hex[:8]
                     changed += 1
                 if "indexed" not in d:
                     index_path = self._index_path(d["id"])
-                    if index_path.exists():
+                    if index_path is not None and index_path.exists():
                         try:
                             d["chars"] = len(index_path.read_text(encoding="utf-8", errors="ignore"))
                             d["indexed"] = True
@@ -204,15 +213,41 @@ class KnowledgeService:
                 log.info("知识库清单已迁移（%d 处变更，共 %d 条）", changed, len(manifest))
         return changed
 
-    def _index_path(self, doc_id: str) -> Path:
+    def _index_path(self, doc_id: str) -> Path | None:
+        """索引文本路径；id 不合规时返回 None（调用方一律按「未索引」处理）。"""
+        if not _valid_id(doc_id):
+            log.warning("知识库条目 id 不合规，拒绝拼接索引路径：%r", doc_id)
+            return None
         return paths.knowledge_text_dir() / f"{doc_id}.txt"
 
     @staticmethod
     def _ensure_id(entry: dict) -> bool:
-        if not entry.get("id"):
+        """补齐缺失或不合规的 id（旧版本清单 / 被篡改的清单）。"""
+        if not _valid_id(entry.get("id")):
             entry["id"] = uuid.uuid4().hex[:8]
             return True
         return False
+
+    @staticmethod
+    def _entry_source(entry: dict) -> Path | None:
+        """清单条目的原件路径，必须真实落在 knowledge 目录内。
+
+        `path` 同样来自 manifest.json，可能被篡改指向应用配置或任意文件；
+        越界条目一律返回 None，调用方既不能读、也不能抽正文、更不能删。
+        """
+        raw = str(entry.get("path") or "").strip()
+        if not raw:
+            return None
+        try:
+            candidate = Path(raw).resolve()
+            root = paths.knowledge_dir().resolve()
+        except (OSError, ValueError) as exc:
+            log.warning("知识库条目路径无法解析（%s）：%s", entry.get("name"), exc)
+            return None
+        if not candidate.is_relative_to(root):
+            log.warning("知识库条目路径越界，已跳过：%s（%s）", entry.get("name"), raw)
+            return None
+        return candidate
 
     # ---- 入库 ----------------------------------------------------------
     def _register(self, dest: Path, project_id: str) -> dict:
@@ -259,8 +294,14 @@ class KnowledgeService:
             entry["chars"] = 0
             entry["index_note"] = "未抽取到文本（可能是扫描件或空文档）"
             return False
+        index_path = self._index_path(entry.get("id") or "")
+        if index_path is None:
+            entry["indexed"] = False
+            entry["chars"] = 0
+            entry["index_note"] = "条目 id 不合规，未建立正文索引（可重新入库修复）"
+            return False
         try:
-            self._index_path(entry["id"]).write_text(text, encoding="utf-8")
+            index_path.write_text(text, encoding="utf-8")
         except OSError as exc:
             log.error("写入索引文本失败（%s）：%s", source.name, exc)
             entry["indexed"] = False
@@ -327,15 +368,16 @@ class KnowledgeService:
             if self._ensure_id(entry):
                 self._save_manifest(manifest)
 
-        path = Path(entry.get("path", ""))
-        if not path.exists():
+        path = self._entry_source(entry)
+        if path is None or not path.exists():
+            note = "原始文件已不存在" if path is not None else "原始文件路径无效或不在知识库目录内"
             with _manifest_lock:
                 manifest = self._load_manifest()
                 for d in manifest:
                     if d.get("id") == doc_id:
                         d["indexed"] = False
                         d["chars"] = 0
-                        d["index_note"] = "原始文件已不存在"
+                        d["index_note"] = note
                 self._save_manifest(manifest)
             return False
 
@@ -367,18 +409,24 @@ class KnowledgeService:
             if only_missing and entry.get("indexed"):
                 continue
             stats["total"] += 1
-            path = Path(entry.get("path", ""))
-            if not path.exists():
+            # 缺 id / id 不合规的条目也要能参与重建：先补一个合法 id，
+            # 否则下面回写 updates 时会 KeyError 打断整批重建。
+            original_id = str(entry.get("id") or "")
+            changed = self._ensure_id(entry)
+            path = self._entry_source(entry)
+            if path is None or not path.exists():
                 entry["indexed"] = False
                 entry["chars"] = 0
-                entry["index_note"] = "原始文件已不存在"
+                entry["index_note"] = ("原始文件已不存在" if path is not None
+                                       else "原始文件路径无效或不在知识库目录内")
                 stats["failed"] += 1
             elif self._build_index(entry, path):
                 stats["done"] += 1
                 self._cache.drop(entry.get("id") or "")
             else:
                 stats["failed"] += 1
-            updates[entry["id"]] = entry
+            # 回写按清单里的原 id 命中；id 是本次补出来的条目才用新 id
+            updates[original_id if (changed and original_id) else entry["id"]] = entry
 
         if updates:
             with _manifest_lock:
@@ -407,17 +455,19 @@ class KnowledgeService:
             if entry is None:
                 return False
 
-        original = Path(entry.get("path") or "")
-        if original.exists():
+        original = self._entry_source(entry)
+        if original is not None and original.exists():
             try:
                 original.unlink()
             except OSError as exc:
                 log.warning("删除知识库原件失败（%s）：%s", original, exc)
                 return False
-        try:
-            self._index_path(doc_id).unlink(missing_ok=True)
-        except OSError as exc:
-            log.warning("删除索引文本失败（%s）：%s", doc_id, exc)
+        index_path = self._index_path(doc_id)
+        if index_path is not None:
+            try:
+                index_path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("删除索引文本失败（%s）：%s", doc_id, exc)
 
         with _manifest_lock:
             manifest = self._load_manifest()
@@ -438,7 +488,7 @@ class KnowledgeService:
         if cached is not None:
             return cached
         source = self._index_path(doc_id)
-        if not source.exists():
+        if source is None or not source.exists():
             return None
         try:
             text = source.read_text(encoding="utf-8", errors="ignore")

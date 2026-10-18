@@ -21,8 +21,14 @@ _DOC_EXTENSIONS = (
 
 _IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
 
-# 轮询连续失败多少次后判定为「异常」
+# 轮询连续失败多少次后判定为「异常」并尝试重建连接
 _FAILURE_THRESHOLD = 5
+
+# 两次重建连接的最小间隔（秒）：微信没登录时避免每轮都疯狂重连
+_RECOVER_INTERVAL = 30.0
+
+# 自动入库文件的大小上限：复制与建索引之前就拦住超大文件
+_MAX_AUTO_FILE_BYTES = 50 * 1024 * 1024
 
 _MODULE_CANDIDATES = ("wxautox4", "wxauto4", "wxauto")
 
@@ -40,7 +46,14 @@ class WeChatService:
         self._last_error = ""
         self._failures = 0
         self._last_message_at = ""
+        # 构造 WeChat() 可能耗时数秒（UIA 初始化）：用单独一把锁串行化构造，
+        # 绝不能持有 _lock —— 否则停止监听/退出会被一起拖住
+        self._construct_lock = threading.Lock()
+        self._recovering = False
+        self._last_recover_at = 0.0
         self._lock = threading.RLock()
+        # wxauto4 回调模式下已订阅的会话；新建会话需要定期补订阅
+        self._subscribed: set[str] = set()
 
     # ---- 基础状态 -------------------------------------------------------
     def set_knowledge(self, knowledge) -> None:
@@ -107,19 +120,36 @@ class WeChatService:
             log.error("%s", self._last_error)
             return False
         with self._lock:
-            if self._wx is None:
-                cls = self._module.WeChat
+            if self._wx is not None:
+                return True
+        # 构造在 _construct_lock 里做，且不持有 _lock：
+        # stop_listening / status 等只拿 _lock，不会被 UIA 初始化卡住
+        with self._construct_lock:
+            with self._lock:
+                if self._wx is not None:
+                    return True
+            cls = self._module.WeChat
+            wx = None
+            error = ""
+            try:
                 try:
-                    try:
-                        self._wx = cls(ads=False)
-                    except TypeError:
-                        self._wx = cls()
-                    log.info("微信客户端已连接")
-                except Exception as exc:
-                    self._last_error = str(exc)
-                    log.warning("连接微信失败：%s", exc)
-                    return False
-        return True
+                    wx = cls(ads=False)
+                except TypeError:
+                    wx = cls()
+            except Exception as exc:
+                error = str(exc)
+            with self._lock:
+                if wx is not None and self._wx is None:
+                    self._wx = wx
+                if self._wx is not None:
+                    self._last_error = ""
+                elif error:
+                    self._last_error = error
+            if self._wx is not None:
+                log.info("微信客户端已连接")
+                return True
+            log.warning("连接微信失败：%s", error)
+            return False
 
     # ---- 联系人 ---------------------------------------------------------
     def get_contacts(self) -> list[str]:
@@ -248,26 +278,36 @@ class WeChatService:
                 self._last_error = "上一次监听线程仍未退出，请稍后再试"
                 log.warning("%s", self._last_error)
                 return False
-            if not self._wx and not self.start():
+        # 连接在 _lock 之外完成：构造微信客户端可能很慢
+        if self._wx is None and not self.start():
+            raise RuntimeError(self._last_error or "微信未登录")
+        with self._lock:
+            if self._listening:
+                return True
+            wx = self._wx
+            if wx is None:
+                self._listening = False
                 raise RuntimeError(self._last_error or "微信未登录")
             self._on_message = on_message
             self._listening = True
             self._failures = 0
 
-            if hasattr(self._wx, "GetNextNewMessage"):
+            if hasattr(wx, "GetNextNewMessage"):
                 self._thread = threading.Thread(target=self._poll_new_messages,
                                                 name="wx-poll", daemon=True)
                 self._thread.start()
-            elif hasattr(self._wx, "AddListenChat") and hasattr(self._wx, "StartListening"):
-                for name in self.get_contacts():
-                    try:
-                        self._wx.AddListenChat(name, self._listen_callback)
-                    except Exception as exc:
-                        log.warning("订阅会话 %s 失败：%s", name, exc)
+            elif hasattr(wx, "AddListenChat") and hasattr(wx, "StartListening"):
+                self._subscribed = set()
+                self._subscribe_contacts()
                 try:
-                    self._wx.StartListening()
+                    wx.StartListening()
                 except Exception as exc:
                     log.warning("启动微信监听回调失败：%s", exc)
+                # 回调模式只在启动时订阅一次，之后新建的会话永远收不到消息：
+                # 起一个低频线程补订阅（1 秒粒度检查停止标志，能及时退出）
+                self._thread = threading.Thread(target=self._refresh_subscriptions,
+                                                name="wx-listen-refresh", daemon=True)
+                self._thread.start()
             else:
                 self._thread = threading.Thread(target=self._poll_loop,
                                                 name="wx-poll-fallback", daemon=True)
@@ -310,15 +350,33 @@ class WeChatService:
             if not hasattr(wx, "SendMsg"):
                 raise RuntimeError("当前 wxauto 版本不支持发送消息")
             try:
-                wx.SendMsg(text, contact)
+                response = wx.SendMsg(text, contact)
             except TypeError:
                 wx.ChatWith(contact)
-                wx.SendMsg(text)
+                response = wx.SendMsg(text)
+            # wxauto4 返回 WxResponse：忽略它会把「发送失败」报成成功
+            self._raise_on_send_failure(response)
         except RuntimeError:
             raise
         except Exception as exc:
             raise RuntimeError(f"发送失败：{exc}") from exc
         log.info("已发送微信消息给 %s", contact)
+
+    @staticmethod
+    def _raise_on_send_failure(response) -> None:
+        if response is None:
+            return
+        success = getattr(response, "is_success", None)
+        if success is None:
+            success = getattr(response, "success", None)
+        if callable(success):
+            try:
+                success = success()
+            except Exception:
+                success = None
+        if success is False:
+            detail = getattr(response, "message", "") or str(response)
+            raise RuntimeError(f"发送失败：{detail}")
 
     def _dispatch(self, msg: dict) -> None:
         self._last_message_at = datetime.now().isoformat(timespec="seconds")
@@ -344,11 +402,42 @@ class WeChatService:
                     msg["sender"] = who
         self._dispatch(msg)
 
+    def _subscribe_contacts(self) -> None:
+        """把还没订阅的会话补进 AddListenChat（回调模式下新会话不会自动收到）。"""
+        wx = self._wx
+        if wx is None or not hasattr(wx, "AddListenChat"):
+            return
+        for name in self.get_contacts():
+            if not name or name in self._subscribed:
+                continue
+            try:
+                wx.AddListenChat(name, self._listen_callback)
+                self._subscribed.add(name)
+                log.debug("已订阅微信会话：%s", name)
+            except Exception as exc:
+                log.warning("订阅会话 %s 失败：%s", name, exc)
+
+    def _refresh_subscriptions(self) -> None:
+        """低频补订阅：每 30 秒检查一次新会话，停止时最多 1 秒内退出。"""
+        while self._listening:
+            for _ in range(30):
+                if not self._listening:
+                    return
+                time.sleep(1.0)
+            try:
+                self._subscribe_contacts()
+            except Exception as exc:
+                log.debug("刷新微信会话订阅失败：%s", exc)
+
     def _poll_new_messages(self) -> None:
         while self._listening:
             try:
+                wx = self._wx
+                if wx is None:
+                    # 客户端已被 _recover 丢弃且还没重建好，算一次失败继续计数
+                    raise RuntimeError("微信客户端未连接")
                 while True:
-                    result = self._wx.GetNextNewMessage()
+                    result = wx.GetNextNewMessage()
                     if not result:
                         break
                     chat, msgs = self._unpack_new_messages(result)
@@ -368,6 +457,8 @@ class WeChatService:
         if self._failures:
             log.info("微信监听已恢复正常（此前连续失败 %d 次）", self._failures)
         self._failures = 0
+        # 恢复正常后重置冷却，下次故障可以立即重建
+        self._last_recover_at = 0.0
         if self._last_error:
             self._last_error = ""
 
@@ -376,8 +467,44 @@ class WeChatService:
         if self._failures == 1:
             log.warning("%s：%s", what, exc)
         elif self._failures == _FAILURE_THRESHOLD:
+            log.error("%s（已连续失败 %d 次）：%s", what, self._failures, exc)
+        if self._failures >= _FAILURE_THRESHOLD:
+            # 状态文案每轮都刷新，重建由 _recover 自己按冷却时间控制
             self._last_error = f"{what}（已连续失败 {self._failures} 次）：{exc}"
-            log.error("%s", self._last_error)
+            self._recover()
+
+    def _recover(self) -> bool:
+        """重建微信客户端：微信重启 / 掉线 / UIA 失效后自动恢复（在轮询线程里调用）。"""
+        with self._lock:
+            if not self._listening or self._recovering:
+                return False
+            now = time.monotonic()
+            if self._last_recover_at and now - self._last_recover_at < _RECOVER_INTERVAL:
+                return False  # 冷却期内只更新状态，不重连
+            self._recovering = True
+            self._last_recover_at = now
+            self._wx = None  # 丢掉坏掉的客户端，交给 start() 重新构造
+        ok = False
+        try:
+            # 构造 WeChat 可能耗时数秒，必须在锁外做；start() 自己会拿锁
+            ok = self.start()
+        except Exception as exc:
+            log.warning("重建微信连接失败：%s", exc)
+            with self._lock:
+                self._last_error = f"重建微信连接失败：{exc}"
+        finally:
+            with self._lock:
+                self._recovering = False
+        if ok:
+            with self._lock:
+                self._failures = 0
+                self._last_error = ""
+                # 新客户端没有旧客户端的订阅，交给刷新线程重新补
+                self._subscribed = set()
+            log.info("微信监听已重建连接")
+        else:
+            log.warning("微信连接重建失败，%.0f 秒后重试", _RECOVER_INTERVAL)
+        return ok
 
     @staticmethod
     def _unpack_new_messages(result):
@@ -392,6 +519,8 @@ class WeChatService:
         seen_set: set[str] = set()
         while self._listening:
             try:
+                if self._wx is None:
+                    raise RuntimeError("微信客户端未连接")
                 for msg in self.get_new_messages(limit=20):
                     key = repr((msg.get("sender"), msg.get("content"), msg.get("type")))
                     if key in seen_set:
@@ -461,9 +590,15 @@ class WeChatService:
         if mtype in ("system", "time", "recall"):
             return
 
+        # 只有真正的文件消息才入库。文本消息的内容永远不能被当成路径：
+        # 联系人发来一句 `C:\Users\me\passwords.txt` 就会把本机文件复制进知识库，
+        # 之后任意一次检索都可能把它注入云端模型的上下文。
+        if mtype != "file":
+            return
+
         obj = msg.get("_obj")
         incoming = msg.get("direction", "in") != "out"
-        if mtype == "file" and obj is not None and hasattr(obj, "download"):
+        if obj is not None and hasattr(obj, "download"):
             try:
                 try:
                     p = obj.download(dir_path=str(paths.knowledge_dir()))
@@ -478,9 +613,7 @@ class WeChatService:
         path = self._extract_file_path(msg)
         if not path:
             return
-        p = Path(path)
-        if p.exists() and p.is_file() and p.suffix.lower() in _DOC_EXTENSIONS:
-            self._register_file(p, msg, incoming)
+        self._register_file(Path(path), msg, incoming)
 
     def _register_file(self, p: Path, msg: dict, incoming: bool = True) -> None:
         if not p.exists() or not p.is_file():
@@ -488,6 +621,29 @@ class WeChatService:
         if p.suffix.lower() in _IMAGE_EXTENSIONS:
             log.debug("跳过图片文件自动入库：%s", p.name)
             return
+        if p.suffix.lower() not in _DOC_EXTENSIONS:
+            log.debug("跳过不支持自动入库的扩展名：%s", p.name)
+            return
+        if p.is_symlink():
+            log.warning("跳过符号链接文件自动入库：%s", p)
+            return
+        try:
+            if p.stat().st_size > _MAX_AUTO_FILE_BYTES:
+                log.warning("文件超过自动入库上限（%d 字节），已跳过：%s",
+                            _MAX_AUTO_FILE_BYTES, p)
+                return
+        except OSError as exc:
+            log.warning("读取文件大小失败，跳过自动入库（%s）：%s", p, exc)
+            return
+        # 显式路径可能指向应用自己的数据目录（配置、消息、备份）：
+        # 下载得到的文件本来就落在 knowledge_dir，是允许的
+        try:
+            if p.is_relative_to(paths.app_data_dir()) and \
+                    not p.is_relative_to(paths.knowledge_dir()):
+                log.warning("拒绝把应用数据目录内的文件自动入库：%s", p)
+                return
+        except OSError:
+            pass
         try:
             project_id = self.project_for_contact(msg.get("sender") or msg.get("chat") or "")
             entry = self._knowledge.add_document(p, project_id)
@@ -499,14 +655,23 @@ class WeChatService:
 
     @staticmethod
     def _extract_file_path(msg: dict) -> str | None:
+        """只接受消息对象上明确给出的本地文件字段，绝不解析文本内容。
+
+        UNC/相对路径/非绝对路径一律拒绝：UNC 在 exists() 时就会发起 SMB 连接。
+        """
         for key in ("file", "file_path", "path"):
             val = msg.get(key)
-            if val:
-                return str(val)
-        content = msg.get("content", "")
-        if isinstance(content, str):
-            content = content.strip().strip('"').strip("'")
-            low = content.lower()
-            if len(content) < 500 and any(low.endswith(ext) for ext in _DOC_EXTENSIONS):
-                return content
+            if not val:
+                continue
+            text = str(val).strip().strip('"').strip("'")
+            if not text:
+                continue
+            if text.startswith(("\\\\", "//")):
+                log.warning("拒绝微信消息里的 UNC 文件路径：%s", text)
+                return None
+            candidate = Path(text)
+            if not candidate.is_absolute() or not candidate.drive:
+                log.warning("拒绝微信消息里的非绝对文件路径：%s", text)
+                return None
+            return text
         return None

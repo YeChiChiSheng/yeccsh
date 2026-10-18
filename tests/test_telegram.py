@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -32,13 +33,38 @@ def service(config) -> TelegramService:
     ("socks4://127.0.0.1:1080", ("socks4", "127.0.0.1", 1080)),
 ])
 def test_parse_proxy_accepts_common_forms(raw, expected):
-    scheme, host, port, _user, _pw = parse_proxy(raw)
+    scheme, host, port, rdns, _user, _pw = parse_proxy(raw)
     assert (scheme, host, port) == expected
+    assert rdns is True
 
 
 def test_parse_proxy_with_auth():
-    scheme, host, port, user, password = parse_proxy("socks5://bob:secret@127.0.0.1:7897")
-    assert (scheme, host, port, user, password) == ("socks5", "127.0.0.1", 7897, "bob", "secret")
+    """Telethon 需要 6 元组：认证信息必须在 username/password 位上。"""
+    scheme, host, port, rdns, user, password = parse_proxy(
+        "socks5://bob:secret@127.0.0.1:7897")
+    assert (scheme, host, port, rdns, user, password) == (
+        "socks5", "127.0.0.1", 7897, True, "bob", "secret")
+
+
+def test_parse_proxy_rejects_https():
+    with pytest.raises(TelegramError):
+        parse_proxy("https://127.0.0.1:8080")
+
+
+def test_proxy_without_python_socks_is_reported(service, config, monkeypatch):
+    """回归：缺 python-socks 时 Telethon 会静默忽略代理，必须提前报错。"""
+    import yeccsh.services.telegram as telegram_module
+
+    config.update_section("telegram", api_id="123", api_hash="abc",
+                          phone="+8613", proxy="socks5://127.0.0.1:7897")
+    monkeypatch.setattr(telegram_module, "_import_telethon",
+                        lambda: (object, object(), Exception, object))
+    monkeypatch.setattr(telegram_module, "_has_proxy_support", lambda: False)
+    monkeypatch.setattr(service, "_load_session", lambda: "")
+
+    with pytest.raises(TelegramError) as err:
+        asyncio.run(service._ensure_client())
+    assert "python-socks" in str(err.value)
 
 
 def test_parse_proxy_empty_means_direct():
@@ -165,6 +191,61 @@ def test_ask_returns_none_when_cancelled(service):
     assert service._ask("code", "验证码？") is None
 
 
+class _HistoryMessage:
+    def __init__(self, content, when):
+        self.message = content
+        self.date = when
+        self.photo = None
+        self.document = None
+        self.voice = None
+        self.out = False
+
+    async def get_sender(self):
+        return SimpleNamespace(first_name="张三", last_name="")
+
+
+def test_message_to_record(service):
+    message = _HistoryMessage("历史消息", datetime(2026, 10, 18, 12, 0,
+                                                  tzinfo=timezone.utc))
+    record = asyncio.run(service._message_to_record(message, "客户群"))
+    assert record["sender"] == "张三"
+    assert record["chat"] == "客户群"
+    assert record["content"] == "历史消息"
+    assert record["type"] == "text"
+    assert record["direction"] == "in"
+    assert record["ts"].startswith("2026-10-18")
+
+
+def test_history_sync_uses_watermark(service, config):
+    """历史补同步只补水位线之后的消息，避免每次启动重复入库。"""
+    from types import SimpleNamespace as NS
+
+    config.update_section("telegram", sync_history=True, history_limit=10,
+                          last_sync_at="2026-10-18T00:00:00+00:00")
+    old = _HistoryMessage("旧消息", datetime(2026, 10, 17, 12, 0,
+                                            tzinfo=timezone.utc))
+    new = _HistoryMessage("新消息", datetime(2026, 10, 18, 12, 0,
+                                            tzinfo=timezone.utc))
+
+    class FakeClient:
+        async def iter_dialogs(self, limit):
+            yield NS(name="客户群", entity=object())
+
+        def iter_messages(self, entity, limit):
+            async def gen():
+                for message in (old, new):
+                    yield message
+            return gen()
+
+    received: list[dict] = []
+    service._on_message = received.append
+    asyncio.run(service._sync_history_async(FakeClient()))
+
+    assert [r["content"] for r in received] == ["新消息"]
+    saved = config.section("telegram").get("last_sync_at")
+    assert saved and saved.startswith("2026-10-18")
+
+
 def test_prompt_request_decisions_are_final():
     request = PromptRequest("code", "验证码？", timeout=0.05)
     request.answer("123")
@@ -265,6 +346,222 @@ def test_friendly_messages():
     assert "代理" in _friendly(TimeoutError("timed out"))
     assert "稍后再试" in _friendly(Exception("FLOOD_WAIT_30"))
     assert "api_id" in _friendly(Exception("The api_id/api_hash combination is invalid"))
+
+
+# ---------------- 监听协程（假 Telethon，不联网） ----------------
+class _FakeListenClient:
+    """假客户端：run_until_disconnected 里触发一条实时消息后返回。"""
+
+    def __init__(self):
+        self.handlers: list = []
+        self.connected = False
+        self.session = SimpleNamespace(save=lambda: "fake-session")
+
+    def is_connected(self):
+        return self.connected
+
+    async def connect(self):
+        self.connected = True
+
+    async def is_user_authorized(self):
+        return True
+
+    async def get_me(self):
+        return SimpleNamespace(first_name="测试", last_name="账号",
+                               username="", id=1)
+
+    def on(self, event):
+        def decorator(func):
+            self.handlers.append(func)
+            return func
+        return decorator
+
+    def remove_event_handler(self, handler):
+        if handler in self.handlers:
+            self.handlers.remove(handler)
+
+    async def run_until_disconnected(self):
+        # 模拟连接建立后收到一条实时消息，然后连接结束
+        await self.handlers[-1](_fake_event(
+            text="实时消息", sender_name="张三", chat_name="项目群"))
+
+    async def disconnect(self):
+        self.connected = False
+
+
+def test_listen_async_registers_handler_and_delivers_messages(service, config,
+                                                              monkeypatch):
+    """监听协程：注册 NewMessage handler、转换并回调实时消息、结束后复位状态。"""
+    import yeccsh.services.telegram as telegram_module
+
+    config.update_section("telegram", api_id="123", api_hash="abc",
+                          phone="+8613", sync_history=False)
+    client = _FakeListenClient()
+
+    async def fake_ensure_client():
+        return client
+
+    monkeypatch.setattr(service, "_ensure_client", fake_ensure_client)
+    monkeypatch.setattr(service, "_save_session", lambda value: None)
+    monkeypatch.setattr(
+        telegram_module, "_import_telethon",
+        lambda: (object, SimpleNamespace(NewMessage=object()), Exception, object))
+
+    received: list[dict] = []
+    service._on_message = received.append
+    service._listening = True
+
+    asyncio.run(service._listen_async())
+
+    assert len(client.handlers) == 1, "NewMessage handler 必须注册一次"
+    assert [r["content"] for r in received] == ["实时消息"]
+    assert received[0]["chat"] == "项目群"
+    assert received[0]["direction"] == "in"
+    assert service.listening() is False, "协程结束后应复位监听标志"
+    assert service.authorized() is True
+    assert service._me == "测试 账号"
+
+
+# ---------------- 停止与退出登录（假客户端，不联网） ----------------
+class _FakeClient:
+    """假 Telethon 客户端：只记录 disconnect / log_out 调用。"""
+
+    def __init__(self, *, supports_logout: bool = True, logout_error=None):
+        self.disconnects = 0
+        self.logouts = 0
+        self._logout_error = logout_error
+        if supports_logout:
+            self.log_out = self._log_out    # 不支持的客户端压根没有这个属性
+
+    def is_connected(self) -> bool:
+        return True
+
+    async def disconnect(self) -> None:
+        self.disconnects += 1
+
+    async def _log_out(self) -> None:
+        self.logouts += 1
+        if self._logout_error is not None:
+            raise self._logout_error
+
+
+def test_stop_shuts_down_loop_and_is_idempotent(service):
+    client = _FakeClient()
+    service._client = client
+    service._handler = object()
+    service._listening = True
+    service._ensure_loop()
+    thread = service._thread
+    assert thread is not None and thread.is_alive()
+
+    service.stop()
+
+    assert client.disconnects == 1, "停止监听应先断开连接"
+    assert thread.is_alive() is False, "tg-loop 线程必须退出，不能残留"
+    assert service._thread is None
+    assert service._loop is None
+    assert service._client is None, "下次连接应重新建客户端"
+    assert service._handler is None
+    assert service.listening() is False
+
+    started = time.monotonic()
+    service.stop()          # 幂等：没有 client / loop 时立刻返回
+    service.stop()
+    assert time.monotonic() - started < 1.0, "重复 stop() 不该再等 15 秒"
+
+
+def test_listen_after_stop_rebuilds_loop(service, config, monkeypatch):
+    """stop() 之后必须还能重新启动（stop 不能把服务做成一次性的）。"""
+    config.update_section("telegram", api_id="123", api_hash="abc", phone="+8613")
+    monkeypatch.setattr(service, "installed", lambda: True)
+
+    async def fake_listen():
+        return None
+
+    monkeypatch.setattr(service, "_listen_async", fake_listen)
+
+    service._client = _FakeClient()
+    service._ensure_loop()
+    first = service._thread
+    service.stop()
+    assert first is not None and first.is_alive() is False
+    assert service._thread is None
+
+    service.start_listening(lambda msg: None)
+    try:
+        assert service._thread is not None and service._thread.is_alive()
+        assert service._thread is not first, "应重新起一条事件循环线程"
+        assert service._loop is not None
+    finally:
+        service.stop()
+
+
+def test_forget_session_revokes_on_server_and_drops_client(service, data_home):
+    service._save_session("session-value")
+    fake = _FakeClient()
+    service._client = fake
+    service._authorized = True
+    service._me = "张三"
+    service._last_error = "旧错误"
+    service._ensure_loop()
+
+    service.forget_session()
+
+    assert fake.logouts == 1, "退出登录要让服务端吊销授权，否则凭据会被重新写回"
+    assert service._client is None
+    assert service._thread is None
+    assert service.has_session() is False
+    assert service.authorized() is False
+    assert service._me == ""
+    assert service._last_error == ""
+
+
+def test_forget_session_rebuilds_client_after_stop(service, config, data_home,
+                                                   monkeypatch):
+    """界面上的顺序是 stop() → forget_session()，吊销要在重建的连接上完成。"""
+    config.update_section("telegram", api_id="123", api_hash="abc", phone="+8613")
+    service._save_session("session-value")
+    monkeypatch.setattr(service, "installed", lambda: True)
+    fake = _FakeClient()
+
+    async def fake_ensure_client():
+        service._client = fake
+        return fake
+
+    monkeypatch.setattr(service, "_ensure_client", fake_ensure_client)
+    service._client = None              # stop() 之后客户端已经被收走
+
+    service.forget_session()
+
+    assert fake.logouts == 1, "没有内存客户端时也要按本地凭据去吊销"
+    assert fake.disconnects == 1, "吊销用的临时连接用完要断开"
+    assert service._client is None
+    assert service.has_session() is False
+
+
+def test_forget_session_without_logout_support(service, data_home):
+    service._save_session("session-value")
+    fake = _FakeClient(supports_logout=False)
+    service._client = fake
+    service._ensure_loop()
+
+    service.forget_session()        # 不支持 log_out 也不能抛异常
+
+    assert service._client is None
+    assert service.has_session() is False
+
+
+def test_forget_session_survives_logout_failure(service, data_home):
+    service._save_session("session-value")
+    fake = _FakeClient(logout_error=RuntimeError("网络断了"))
+    service._client = fake
+    service._ensure_loop()
+
+    service.forget_session()        # 吊销失败只记日志
+
+    assert fake.logouts == 1
+    assert service._client is None
+    assert service.has_session() is False, "吊销失败也要删掉本地凭据"
 
 
 # ---------------- 单例 ----------------

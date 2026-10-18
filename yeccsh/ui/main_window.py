@@ -30,13 +30,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import paths
+from .. import __version__, paths
 from ..config import Config
 from ..services import activity, models as model_service, summarize
 from ..services.backup import BackupService
 from ..services.clock import clock, resync_system_time
 from ..services.knowledge import KnowledgeService
 from ..services.messages import MessageStore
+from ..services.redact import redact_secrets
 from ..services.scheduler import TaskScheduler
 from ..services.tools import ToolApproval, build_registry
 from ..services.wechat import WeChatService
@@ -50,17 +51,29 @@ _HISTORY_ITEM_CHARS = 2000
 _HISTORY_TOTAL_CHARS = 12000
 # 工具调用过程记录的展示长度上限
 _TOOL_SUMMARY_CHARS = 200
+# 单轮工具调用的数量上限：模型一口气给几十个调用，用户就要连续确认几十次
+MAX_TOOL_CALLS_PER_ROUND = 8
+# 工具循环里各种「跳过」原因的回填文案（模型能看到，用户也能在过程记录里看到）
+_TOO_MANY_CALLS_NOTE = "（本轮工具调用过多，已跳过；请分多次调用）"
+_BUDGET_EXHAUSTED_NOTE = "（工具输出预算已用尽，本次调用未执行）"
+_BUDGET_EXHAUSTED_REPLY = "（工具输出预算已用尽，这一轮的工具调用都没有执行；先把目前的结果给你。）"
+_TOPIC_DELETED_NOTE = "（该话题已被删除，本次工具调用已停止。）"
+# 用户点了「停止」后，工具循环用这个哨兵收尾：它只随过期令牌一起回界面，最终被丢弃
+_CANCELLED = "\x00cancelled"
+# 停止时对已流出文本的落盘标注
+_STOPPED_NOTE = "[已停止生成]"
 
 
 class MainWindow(QWidget):
-    _chat_reply = Signal(str)
-    _chat_delta = Signal(str)
+    _chat_reply = Signal(str, int)
+    _chat_delta = Signal(str, int)
     _wechat_event = Signal(dict)
     _telegram_event = Signal(dict)
     _wechat_detected = Signal(bool)
     _tool_event = Signal(dict)
     _confirm_request = Signal(object)
     _reindex_done = Signal(dict)
+    _clock_job_done = Signal(dict)
 
     def __init__(self, config: Config, services: dict, scheduler: TaskScheduler,
                  parent=None):
@@ -74,6 +87,8 @@ class MainWindow(QWidget):
         self.scheduler = scheduler
 
         self._chat_busy = False
+        # 请求令牌：每次发送自增。停止/发新消息都会让它变旧，旧请求的分片与结果全部丢弃
+        self._chat_token = 0
         self._stream_text: list[str] = []
         self._stream_session: str | None = None
         # 当前视图里是否已经渲染了本轮流式内容（切话题/重绘后必须复位）
@@ -88,8 +103,10 @@ class MainWindow(QWidget):
         self._last_wechat_error = ""
         # wxauto 的导入会初始化 UI Automation，可能耗时很久，所以放到后台线程
         self._wechat_detecting = False
+        # 批量重建索引是否在进行中（放在 __init__ 里显式置位，便于状态机自检）
+        self._reindexing = False
 
-        self.setWindowTitle("yeccsh")
+        self.setWindowTitle(f"yeccsh {__version__}")
         self.setObjectName("mainWindow")
         self.resize(1080, 700)
 
@@ -100,6 +117,8 @@ class MainWindow(QWidget):
         self._wechat_detected.connect(self._on_wechat_detected)
         self._tool_event.connect(self._on_tool_event)
         self._confirm_request.connect(self._handle_confirm)
+        self._reindex_done.connect(self._on_reindex_done)
+        self._clock_job_done.connect(self._on_clock_job_done)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -285,7 +304,7 @@ class MainWindow(QWidget):
         input_row.addWidget(self.send_btn)
         v.addLayout(input_row)
 
-        self.send_btn.clicked.connect(self._send_chat)
+        self.send_btn.clicked.connect(self._on_send_clicked)
         self.chat_input.returnPressed.connect(self._send_chat)
         self.wechat_toggle_btn.clicked.connect(self._toggle_wechat_listening)
         self.telegram_toggle_btn.clicked.connect(self._toggle_telegram_listening)
@@ -549,6 +568,10 @@ class MainWindow(QWidget):
         ):
             return
         removed = self.messages.clear(sid)
+        if removed < 0:
+            # 读取失败时绝不能继续：重写会让整个文件被半截内容替换
+            self.set_hint(self.messages.last_error or "清空失败：消息文件读取失败")
+            return
         if self._stream_session == sid:
             self._stream_session = None  # 正在生成的回复不再回填到这个话题
         if self._current_session_id == sid:
@@ -566,10 +589,15 @@ class MainWindow(QWidget):
             "删除话题", f"确定删除话题「{title}」及其 {count} 条消息记录？"
         ):
             return
+        # 先删消息、成功后再删话题：消息文件读取失败时不能留下「话题没了但
+        # 消息还占着磁盘」的半截状态
+        removed = self.messages.drop(sid)
+        if removed < 0:
+            self.set_hint(self.messages.last_error or "删除失败：消息文件读取失败")
+            return
         if self._stream_session == sid:
             self._stream_session = None
         self.config.remove_session(sid)
-        self.messages.drop(sid)
         if self._current_session_id == sid:
             self._current_session_id = None
             self._stream_rendered = False
@@ -741,6 +769,13 @@ class MainWindow(QWidget):
         history.reverse()
         return history
 
+    def _on_send_clicked(self) -> None:
+        """同一个按钮两种身份：生成中是「停止」，空闲时才是「发送」。"""
+        if self._chat_busy:
+            self._cancel_chat()
+            return
+        self._send_chat()
+
     def _send_chat(self) -> None:
         if self._chat_busy:
             return
@@ -755,7 +790,10 @@ class MainWindow(QWidget):
 
         self.chat_input.clear()
         self._chat_busy = True
-        self.send_btn.setEnabled(False)
+        # 每次发送换一个新令牌：旧请求的迟到分片与结果都靠它对不上而被丢弃
+        self._chat_token += 1
+        token = self._chat_token
+        self._set_send_state(busy=True)
         self.model_label.setText("模型：生成中…")
         self.set_hint("")
         try:
@@ -772,35 +810,90 @@ class MainWindow(QWidget):
             # 知识库检索与历史组装都要读磁盘，交给工作线程做，避免卡住界面
             threading.Thread(
                 target=self._run_chat,
-                args=(provider, text, None, None, registry),
+                args=(provider, text, None, None, registry, token),
                 name="chat", daemon=True,
             ).start()
         except Exception as exc:
             # 准备阶段失败（磁盘写不了、线程起不来等）：绝不能把发送按钮永久卡住
             log.exception("发送消息失败")
             self._chat_busy = False
-            self.send_btn.setEnabled(True)
+            self._set_send_state(busy=False)
             self._refresh_model_label()
             self.set_hint(f"发送失败：{exc}")
 
+    def _set_send_state(self, busy: bool) -> None:
+        """生成中按钮变「停止」且始终可点：模型卡住时用户唯一的中断入口。"""
+        self.send_btn.setText("停止" if busy else "发送")
+        self.send_btn.setEnabled(True)
+
+    def _cancel_chat(self) -> None:
+        """用户点了「停止」：立刻回到可发送状态，并让旧请求的结果全部作废。
+
+        注意 HTTP 请求本身没法中断（没有可用的取消句柄）：工作线程是 daemon，
+        它会自己在后台跑完。我们能保证的是不再渲染它的流式分片、丢弃它的最终结果，
+        并且不让它再执行任何工具（见 `_tool_loop` 里的令牌检查）。
+        """
+        self._chat_token += 1  # 作废旧请求：它的分片与结果都会因令牌不符被丢弃
+        sid = self._stream_session
+        streamed = "".join(self._stream_text)
+        already_shown = self._stream_rendered and self._current_session_id == sid
+        self._stream_text = []
+        self._stream_session = None
+        self._stream_rendered = False
+        self._chat_busy = False
+        self._set_send_state(busy=False)
+        self.set_hint("已停止生成。")
+        if streamed.strip():
+            # 有内容才落盘：把已经流出的部分留给用户，并标明这不是完整回复
+            self._save_stopped_text(sid, streamed, render_note=already_shown)
+        self._refresh_model_label()
+        # 与正常收尾一致：话题列表里的条数要跟着更新（不会重绘对话区）
+        self._reload_topics()
+
+    def _save_stopped_text(self, sid: str | None, streamed: str,
+                           render_note: bool) -> None:
+        """把「停止前已经流出」的文本落盘并标注，界面上最多只补一行标注。"""
+        if not sid or not self.config.find_session(sid):
+            log.info("话题已不存在，停止生成的内容未保存")
+            return
+        content = f"{streamed}\n{_STOPPED_NOTE}"
+        record = self.messages.append(sid, {"direction": "assistant", "content": content})
+        if render_note:
+            # 文本已经在视图里了：只补标注，不能把整段再渲染一遍
+            self.chat_display.moveCursor(QTextCursor.End)
+            self.chat_display.insertPlainText(f"\n{_STOPPED_NOTE}")
+            self._scroll_to_end()
+        elif sid == self._current_session_id:
+            self._append_message_html(record)
+            self._scroll_to_end()
+        if record.get("_unsaved"):
+            self.set_hint(f"消息未能写入磁盘：{self.messages.last_error}")
+
     def _run_chat(self, provider, text: str, context: str | None = None,
-                  history: list[dict] | None = None, registry=None) -> None:
+                  history: list[dict] | None = None, registry=None,
+                  token: int | None = None) -> None:
         """后台线程入口。
 
         整体包在 try 里：无论哪一步出问题（组装上下文、取工具清单、调模型），
         都必须回一个信号，否则界面的发送按钮会永久卡在「生成中」。
+
+        token 是本轮请求的令牌：结果带着它回来，用户已点「停止」或已发下一条时，
+        `_append_reply` 会对不上号而整份丢弃（不落盘、不渲染、不动新请求的状态）。
         """
+        token = self._chat_token if token is None else token
         try:
-            final = self._compose_and_run(provider, text, context, history, registry)
+            final = self._compose_and_run(provider, text, context, history, registry, token)
         except Exception as exc:
             log.warning("模型调用失败：%s", exc)
-            self._chat_reply.emit(f"{_FAILED_PREFIX}{exc}")
+            self._chat_reply.emit(f"{_FAILED_PREFIX}{exc}", token)
             return
-        self._chat_reply.emit(final or "")
+        self._chat_reply.emit(final or "", token)
 
     def _compose_and_run(self, provider, text: str, context: str | None,
-                         history: list[dict] | None, registry) -> str:
+                         history: list[dict] | None, registry,
+                         token: int | None = None) -> str:
         """按需组装上下文，然后跑工具循环，返回要展示给用户的文本。"""
+        token = self._chat_token if token is None else token
         session_id = self._stream_session or ""
         if context is None:
             context = ""
@@ -846,23 +939,42 @@ class MainWindow(QWidget):
             tools = None
             rounds = 0
 
-        stream_cb = self._chat_delta.emit if self.config.chat_stream() else None
-        return self._tool_loop(provider, messages, tools, rounds, registry, stream_cb)
+        stream_cb = None
+        if self.config.chat_stream():
+            # 分片也要带上令牌：停止以后还在路上的分片必须被丢掉，不能继续往视图里插字
+            stream_cb = lambda chunk: self._chat_delta.emit(chunk, token)  # noqa: E731
+        return self._tool_loop(provider, messages, tools, rounds, registry, stream_cb,
+                               token=token)
 
     def _tool_loop(self, provider, messages: list[dict], tools, rounds: int,
-                   registry, stream_cb, output_budget: int = 24000) -> str:
+                   registry, stream_cb, output_budget: int = 24000,
+                   token: int | None = None) -> str:
         """多轮工具调用循环，返回要展示给用户的文本。
 
         - 配额用尽的那一轮**不再执行工具**，免得用户白白确认一堆操作；
         - 相同的 (工具, 参数) 只执行一次，重复调用直接复用结果；
-        - 工具输出有总预算，防止上下文与费用线性膨胀。
+        - 单轮调用数量有上限，多出来的直接跳过并告知模型；
+        - 工具输出有总预算，预算用尽后**一个工具都不再执行**（有副作用的尤其不能跑）；
+        - 话题在生成过程中被删除时立即停手，不再弹确认框；
+        - 用户点了「停止」（令牌作废）时立刻返回 `_CANCELLED`，之后既不再请求模型，
+          也不再执行任何工具（尤其不能弹确认框、跑命令或写文件）。
         """
+        token = self._chat_token if token is None else token
         memo: dict[str, tuple[bool, str]] = {}
         budget = output_budget
         limit_note = "（工具调用轮数已达上限，先把目前的结果给你；可以继续追问。）"
+        # 判重与「话题是否还在」都以循环开始时的会话为准
+        session_id = self._stream_session
 
         for round_index in range(rounds + 1):
             last_round = round_index >= rounds
+            if token != self._chat_token:
+                # 已经取消：连模型都别再请求（HTTP 也没法中断，但可以不再发起新的）
+                log.info("生成已取消，停止请求模型")
+                return _CANCELLED
+            # 每轮开始都要清空界面上的「本轮流式文本」：信号按 emit 顺序排队送达，
+            # 不清空的话多轮工具之后最后一段回复会被流式一次、再整段重渲染一次
+            self._tool_event.emit({"phase": "round_start", "token": token})
             result = provider.chat_with_tools(messages, on_delta=stream_cb, tools=tools)
             if not result.tool_calls:
                 return result.content
@@ -872,28 +984,66 @@ class MainWindow(QWidget):
 
             messages.append(result.assistant_message())
             if result.content.strip():
-                self._tool_event.emit({"phase": "note", "text": result.content})
-            for call in result.tool_calls:
-                key = f"{call.name}:{json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)}"
+                self._tool_event.emit({"phase": "note", "text": result.content,
+                                       "token": token})
+
+            executed = 0
+            budget_skipped = 0
+            too_many_skipped = 0
+            for index, call in enumerate(result.tool_calls):
+                if token != self._chat_token:
+                    # 取消后一个工具都不能再执行：副作用收不回来
+                    log.info("生成已取消，剩余工具不再执行")
+                    return _CANCELLED
+                if index >= MAX_TOOL_CALLS_PER_ROUND:
+                    too_many_skipped += 1
+                    messages.append(result.tool_message(call.id, _TOO_MANY_CALLS_NOTE))
+                    continue
+                if budget <= 0:
+                    # 预算用尽后绝不能只是「把结果截成空串」：副作用已经发生了
+                    budget_skipped += 1
+                    messages.append(result.tool_message(call.id, _BUDGET_EXHAUSTED_NOTE))
+                    continue
+                if session_id and not self.config.find_session(session_id):
+                    log.info("话题已被删除，停止执行工具：%s", session_id)
+                    return _TOPIC_DELETED_NOTE
+                key = registry.call_key(call.name, call.arguments)
                 if key in memo:
                     _, output = memo[key]
                     output = "（同一调用本轮已执行过，复用结果）\n" + output
                 else:
                     self._tool_event.emit({"phase": "start", "name": call.name,
-                                           "args": call.arguments})
+                                           "args": call.arguments, "token": token})
                     ok, output = registry.call(call.name, call.arguments)
                     self._tool_event.emit({"phase": "done", "name": call.name,
-                                           "ok": ok, "output": output})
+                                           "ok": ok, "output": output, "token": token})
                     memo[key] = (ok, output)
+                executed += 1
                 if len(output) > budget:
                     output = output[:max(0, budget)] + "…（工具输出预算已用尽）"
                     budget = 0
                 else:
                     budget -= len(output)
                 messages.append(result.tool_message(call.id, output))
+            if too_many_skipped:
+                log.warning("模型单轮给出 %d 个工具调用，超过上限 %d，已跳过 %d 个",
+                            len(result.tool_calls), MAX_TOOL_CALLS_PER_ROUND,
+                            too_many_skipped)
+            if executed == 0 and budget_skipped:
+                # 整轮都因为没预算被跳过：再问模型也只是空转，直接收尾
+                text = (result.content or "").strip()
+                return (f"{text}\n{_BUDGET_EXHAUSTED_REPLY}" if text
+                        else _BUDGET_EXHAUSTED_REPLY)
         return limit_note
 
-    def _on_chat_delta(self, chunk: str) -> None:
+    def _on_chat_delta(self, chunk: str, token: int | None = None) -> None:
+        token = self._chat_token if token is None else token
+        if token != self._chat_token:
+            # 这一轮已经被「停止」或新请求顶掉了：残余分片不能再往视图里插字
+            return
+        if not self._stream_session:
+            # 话题已被删除：残余分片不能再往空视图里插字
+            return
         self._stream_text.append(chunk)
         if self._current_session_id != self._stream_session:
             return
@@ -926,9 +1076,15 @@ class MainWindow(QWidget):
     def _handle_confirm(self, request: ToolApproval) -> None:
         if request.settled:
             return  # 过期请求（后台线程已经放弃等待）不再弹框
-        box = QMessageBox(self)
+        # 设置对话框等应用级模态窗口开着时，主窗口做父窗口会让确认框被挡在后面；
+        # 此时优先挂到当前的模态窗口上，用户才点得到
+        parent = QApplication.activeModalWidget() or self
+        box = QMessageBox(parent)
         box.setIcon(QMessageBox.Warning)
         box.setWindowTitle("Agent 要执行有副作用的操作")
+        # summary 里有模型可控的内容（命令、文件内容预览）。默认 AutoText 会把
+        # 其中的 HTML 当富文本渲染，提示注入可以借此伪装确认框；这里强制纯文本。
+        box.setTextFormat(Qt.PlainText)
         box.setText(request.summary)
         box.setInformativeText(
             f"是否允许本次执行？（{int(request.timeout)} 秒内未响应会自动按拒绝处理）"
@@ -942,6 +1098,11 @@ class MainWindow(QWidget):
         timer.setSingleShot(True)
         timer.timeout.connect(box.reject)
         timer.start(int(request.timeout * 1000))
+        # 窗口藏在托盘里时对话框没有可见的父级，确认框等于不存在：先把窗口请出来
+        if not self.isVisible():
+            self.show_and_raise()
+        box.raise_()
+        box.activateWindow()
         try:
             result = box.exec()
         finally:
@@ -950,7 +1111,17 @@ class MainWindow(QWidget):
             log.info("确认结果已过期（后台线程已按超时处理）：%s", request.name)
 
     def _on_tool_event(self, event: dict) -> None:
+        token = event.get("token")
+        if token is not None and token != self._chat_token:
+            # 已取消（或已被新请求顶掉）的那一轮：工具过程记录不能再落盘/渲染
+            return
         phase = event.get("phase")
+        if phase == "round_start":
+            # 新一轮开始：界面上的流式缓冲要清零，否则多轮时最后一段会被重复渲染。
+            # 只复位不落盘、不显示（这一轮的文字还没出来）
+            self._stream_text = []
+            self._stream_rendered = False
+            return
         sid = self._stream_session
         if not sid:
             return
@@ -963,7 +1134,8 @@ class MainWindow(QWidget):
             text = f"🔧 调用 {event.get('name')}{detail}"
         elif phase == "done":
             marker = "✓" if event.get("ok") else "✗"
-            output = " ".join(str(event.get("output") or "").split())
+            # 工具输出会落进消息文件、活动日志和导出：先脱敏再记录
+            output = redact_secrets(" ".join(str(event.get("output") or "").split()))
             if len(output) > _TOOL_SUMMARY_CHARS:
                 output = output[:_TOOL_SUMMARY_CHARS] + "…"
             text = f"{marker} {event.get('name')}：{output}"
@@ -982,6 +1154,8 @@ class MainWindow(QWidget):
         show = not (self._stream_rendered and self._current_session_id == sid)
         self._store_and_show(sid, {"direction": "assistant", "content": content},
                              render=show)
+        # 这段文字已经落盘，流式缓冲里同步清掉：否则切话题重绘时会被再渲染一遍
+        self._stream_text = []
         self._stream_rendered = False
 
     @staticmethod
@@ -990,16 +1164,27 @@ class MainWindow(QWidget):
             return ""
         for key in ("path", "query", "command", "contact"):
             if args.get(key):
-                value = " ".join(str(args[key]).split())
+                value = redact_secrets(" ".join(str(args[key]).split()))
                 if len(value) > 80:
                     value = value[:80] + "…"
                 return f"（{key}={value}）"
         if not args:
             return ""
-        brief = json.dumps(args, ensure_ascii=False)
+        brief = redact_secrets(json.dumps(args, ensure_ascii=False))
         return f"（{brief[:80]}）" if brief else ""
 
-    def _append_reply(self, reply: str) -> None:
+    def _append_reply(self, reply: str, token: int | None = None) -> None:
+        token = self._chat_token if token is None else token
+        if token != self._chat_token:
+            # 迟到的结果（用户已点「停止」或已发下一条）：不落盘、不渲染、
+            # 更不能复位新请求的状态，否则新请求会被这一份旧结果打断
+            log.info("丢弃过期的生成结果（token %s ≠ 当前 %s）", token, self._chat_token)
+            return
+        if reply == _CANCELLED:
+            # 防御：哨兵正常只会随过期令牌回来。真走到这里就按「停止」收尾，别卡住按钮
+            log.info("收到已取消的生成结果，按停止处理")
+            self._cancel_chat()
+            return
         try:
             self._finish_reply(reply)
         except Exception:
@@ -1009,7 +1194,7 @@ class MainWindow(QWidget):
             self._stream_session = None
             self._stream_rendered = False
             self._chat_busy = False
-            self.send_btn.setEnabled(True)
+            self._set_send_state(busy=False)
             self._refresh_model_label()
             self._reload_topics()
 
@@ -1043,14 +1228,22 @@ class MainWindow(QWidget):
             self.set_hint("该话题已被删除，本次回复未保存。")
             return
         streamed = "".join(self._stream_text)
-        # 只有内容确实等于界面上已渲染的流式文本时才跳过渲染；
-        # 否则「轮数已达上限」这类本地生成的收尾文案会被静默吞掉，用户什么都看不到
-        already_shown = (self._stream_rendered
-                         and self._current_session_id == session_id
-                         and content == streamed)
-        if already_shown:
+        # 当前视图已经逐字渲染过本轮内容吗？
+        same_view = (self._stream_rendered
+                     and self._current_session_id == session_id)
+        if same_view and content == streamed:
             record = self.messages.append(session_id, {"direction": "assistant",
                                                       "content": content})
+        elif same_view and streamed and content.startswith(streamed):
+            # 收尾文案（轮数/预算用尽）是在已流出正文后面追加的：
+            # 只补渲染新增的那一段，否则整段重渲染会让最后一段重复显示
+            record = self.messages.append(session_id, {"direction": "assistant",
+                                                      "content": content})
+            suffix = content[len(streamed):]
+            if suffix:
+                self.chat_display.moveCursor(QTextCursor.End)
+                self.chat_display.insertPlainText(suffix)
+                self._scroll_to_end()
         else:
             record = self._store_and_show(session_id, {"direction": "assistant",
                                                        "content": content})
@@ -1074,6 +1267,16 @@ class MainWindow(QWidget):
         sid = self._current_session_id or ""
         for m in self.messages.load(sid):
             self._append_message_html(m)
+        # 生成中切走再切回：已经流出来但还没落盘的文本必须补渲染，
+        # 否则之后只追加新分片，屏幕上的回复会永久缺开头。
+        # 这里和 `_on_chat_delta` 用同样的写法（不补换行），后续分片才能接着往后写
+        if sid and sid == self._stream_session:
+            streamed = "".join(self._stream_text)
+            if streamed:
+                self.chat_display.moveCursor(QTextCursor.End)
+                self.chat_display.insertHtml("<p><b>助手</b></p>")
+                self.chat_display.insertPlainText(streamed)
+                self._stream_rendered = True
         self._scroll_to_end()
 
     def _append_message_html(self, m: dict) -> None:
@@ -1104,7 +1307,7 @@ class MainWindow(QWidget):
             head = f"{prefix}<b>{escape(name)}</b>"
         html = f"<p>{head}</p>"
         if img:
-            src = _Path(img).as_posix()
+            src = escape(_Path(img).as_posix(), quote=True)
             html += f'<p><img src="file:///{src}" width="260" /></p>'
         if content:
             html += f"<p>{escape(content)}</p>"
@@ -1132,12 +1335,10 @@ class MainWindow(QWidget):
     # ---------- 工具权限告知 ----------------------------------------------
     def _maybe_announce_tools(self) -> None:
         """首次启用工具时明确告知权限范围，避免用户不知情地让模型读到文件。"""
-        from pathlib import Path
-
         section = self.config.section("tools")
         if not section.get("enabled", True) or section.get("notice_shown"):
             return
-        workdir = section.get("workdir") or str(Path.home())
+        workdir = str(build_registry(self.config).workdir())
         readable = [k for k in ("list_dir", "read_file", "search_knowledge",
                                 "list_projects", "recent_activity")
                     if section.get(k, True)]
@@ -1193,7 +1394,21 @@ class MainWindow(QWidget):
         is_password = request.kind == "password"
         title = "Telegram 两步验证" if is_password else "Telegram 登录验证码"
         mode = QLineEdit.Password if is_password else QLineEdit.Normal
-        text, ok = QInputDialog.getText(self, title, request.message, mode)
+        # 超时由界面线程主动关框：否则后台早已放弃，输入框却一直挂在屏幕上
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def close_prompt() -> None:
+            widget = QApplication.activeModalWidget()
+            if widget is not None:
+                widget.reject()
+
+        timer.timeout.connect(close_prompt)
+        timer.start(int(max(1.0, float(request.timeout)) * 1000))
+        try:
+            text, ok = QInputDialog.getText(self, title, request.message, mode)
+        finally:
+            timer.stop()
         if ok and text.strip():
             request.answer(text.strip())
         else:
@@ -1203,6 +1418,12 @@ class MainWindow(QWidget):
         control = msg.get("_control")
         if control == "prompt":
             self._prompt_telegram(msg.get("request"))
+            return
+        if control == "stopped":
+            self.config.update_section("telegram", enabled=False)
+            self.config.save()
+            self.set_hint("已停止 Telegram 监听。")
+            self._update_telegram_status()
             return
         if control == "init":
             if msg.get("ok"):
@@ -1366,21 +1587,42 @@ class MainWindow(QWidget):
         if clock.mode() == "network":
             text += "；当前使用网络时间偏移（可在 设置 → 数据设置 → 时间校准 改回跟随系统时间）"
         elif section.get("fix_system_time", True):
-            ok, message = resync_system_time()
-            if ok:
-                clock.reset()  # 系统时钟已校正：软件直接跟随系统时间
-                text += f"；已校正系统时钟（{message}）"
-                log.info("系统时钟已校正：%s", message)
-            else:
-                # 改不动系统时钟也不能让日期记错：本次会话退回网络时间
-                clock.set_mode("network")
-                text += (f"；校正系统时钟失败（{message}），"
-                         "本次会话改用网络时间记录，以免日期出错")
-                log.warning("系统时钟校正失败，已退回网络时间：%s", message)
+            # w32tm /resync 最长 30 秒：绝不能放在界面线程（状态定时器每 5 秒就会走到这里）
+            self.set_hint("时间校准：检测到较大偏差，正在后台尝试校正系统时钟…")
+            threading.Thread(target=self._clock_fix_worker, args=(text,),
+                             name="clock-fix", daemon=True).start()
+            return
         else:
             clock.set_mode("network")
             text += "；未开启自动校正，本次会话改用网络时间记录"
 
+        self.set_hint(text)
+        log.warning("%s", text)
+
+    def _clock_fix_worker(self, base_text: str) -> None:
+        try:
+            ok, message = resync_system_time()
+        except Exception as exc:
+            ok, message = False, str(exc)
+        try:
+            self._clock_job_done.emit({"ok": ok, "message": message,
+                                       "base_text": base_text})
+        except RuntimeError:
+            log.debug("窗口已销毁，系统时钟校正结果不再回传")
+
+    def _on_clock_job_done(self, payload: dict) -> None:
+        text = str(payload.get("base_text") or "时间校准")
+        message = str(payload.get("message") or "")
+        if payload.get("ok"):
+            clock.reset()  # 系统时钟已校正：软件直接跟随系统时间
+            text += f"；已校正系统时钟（{message}）"
+            log.info("系统时钟已校正：%s", message)
+        else:
+            # 改不动系统时钟也不能让日期记错：本次会话退回网络时间
+            clock.set_mode("network")
+            text += (f"；校正系统时钟失败（{message}），"
+                     "本次会话改用网络时间记录，以免日期出错")
+            log.warning("系统时钟校正失败，已退回网络时间：%s", message)
         self.set_hint(text)
         log.warning("%s", text)
 
@@ -1446,15 +1688,15 @@ class MainWindow(QWidget):
     def _toggle_telegram_listening(self) -> None:
         """主界面那一行按钮：启动 / 停止 Telegram 监听。"""
         if self.telegram.listening():
-            self.telegram.stop()
-            self.config.update_section("telegram", enabled=False)
-            self.config.save()
-            self.set_hint("已停止 Telegram 监听。")
-            self._update_telegram_status()
+            # stop() 最长会等 15 秒断连 + 3 秒线程退出，绝不能在界面线程做
+            self.telegram_toggle_btn.setEnabled(False)
+            self.set_hint("正在停止 Telegram 监听…")
+            threading.Thread(target=self._stop_telegram_worker, name="tg-stop",
+                             daemon=True).start()
             return
         if not self.telegram.installed():
             QMessageBox.information(self, "未安装 telethon",
-                                    "请先执行：pip install telethon pysocks")
+                                    "请先执行：pip install telethon python-socks")
             return
         if not self.telegram.configured():
             QMessageBox.information(
@@ -1470,6 +1712,16 @@ class MainWindow(QWidget):
         ok, note = self.start_telegram_sync()
         self.set_hint(note if ok else f"Telegram 监听启动失败：{note}")
         self._update_telegram_status()
+
+    def _stop_telegram_worker(self) -> None:
+        try:
+            self.telegram.stop()
+        except Exception:
+            log.exception("停止 Telegram 监听时出错")
+        try:
+            self._telegram_event.emit({"_control": "stopped"})
+        except RuntimeError:
+            log.debug("窗口已销毁，停止 Telegram 监听的结果不再回传")
 
     def _on_wechat_event(self, msg: dict) -> None:
         direction = msg.get("direction", "in")

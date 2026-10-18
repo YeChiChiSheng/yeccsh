@@ -43,6 +43,16 @@ def _truncate(text: str) -> str:
     return text
 
 
+# 常用汉字（判断「这段文字像不像正常中文」用；不追求覆盖全，只做区分度）
+_COMMON_CJK = set(
+    "的一是了我不人在他有这个上们来到时大地为子中你说生国年着就那和要她出也得里后"
+    "自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想"
+    "作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很"
+    "给名法间斯知世什两次使身者被高已亲其进此话常与活正感"
+)
+_CN_PUNCT = set("，。！？；：、（）《》“”‘’…—·「」『』【】")
+
+
 def _detect_encoding(raw: bytes) -> str | None:
     """按 BOM 与 NUL 字节分布判断编码；判断不出就返回 None 交给调用方回退。"""
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -56,12 +66,80 @@ def _detect_encoding(raw: bytes) -> str | None:
     if raw.startswith(b"\xfe\xff"):
         return "utf-16-be"
     sample = raw[:4096]
-    if sample and sample.count(0) > len(sample) * 0.25:
-        # 无 BOM 的 UTF-16：ASCII 字符会带大量 NUL，按哪一半更多判断字节序
+    # 无 BOM 的 UTF-16：ASCII 字符会带 NUL。中文为主时 NUL 比例可能很低，
+    # 所以门槛从 25% 降到 2%，并按 NUL 落在奇数位还是偶数位判断字节序。
+    if sample:
         even = sample[0::2].count(0)
         odd = sample[1::2].count(0)
-        return "utf-16-be" if even > odd else "utf-16-le"
+        pairs = max(1, len(sample) // 2)
+        if max(even, odd) >= max(2, int(pairs * 0.02)):
+            return "utf-16-be" if even > odd else "utf-16-le"
     return None
+
+
+def _text_score(text: str) -> float:
+    """给解码结果打分：常用汉字/其它汉字/ASCII/中文标点加分，控制字符和怪符号扣分。"""
+    sample = text[:4096]
+    if not sample:
+        return -1.0
+    common = cjk = ascii_ok = punct = 0
+    for ch in sample:
+        if ch in _COMMON_CJK:
+            common += 1
+        elif "一" <= ch <= "鿿":
+            cjk += 1
+        elif ch.isascii() and (ch.isprintable() or ch in "\r\n\t"):
+            ascii_ok += 1
+        elif ch in _CN_PUNCT:
+            punct += 1
+    good = common * 2 + cjk + ascii_ok + punct
+    weird = len(sample) - (common + cjk + ascii_ok + punct)
+    return (good - weird * 2) / len(sample)
+
+
+def _plausible_text(text: str) -> bool:
+    """这段解码结果像正常文本吗？
+
+    随机字节按 UTF-16 解码几乎总能得到「一堆汉字」，光看 CJK 比例区分不了；
+    正常中文里常用字的比例不会低，纯英文则 ASCII 比例很高，两个都不满足就拒绝。
+    """
+    sample = text[:4096]
+    if not sample:
+        return False
+    common = sum(1 for ch in sample if ch in _COMMON_CJK) / len(sample)
+    ascii_ok = sum(1 for ch in sample
+                   if ch.isascii() and (ch.isprintable() or ch in "\r\n\t")) / len(sample)
+    return common >= 0.02 or ascii_ok >= 0.5
+
+
+def _decode_unknown(raw: bytes) -> str | None:
+    """没有 BOM 也判断不出时，在 GBK / UTF-16 之间挑一个「更像正常文本」的解码。
+
+    这是为了无 BOM 的 UTF-16 中文：旧逻辑会直接按 GBK 解出乱码并入库。
+    两个候选都不像正常文本时返回 None（宁可不索引，也不存乱码）。
+    """
+    candidates: list[tuple[str, str]] = []
+    for encoding in ("gbk", "utf-16-le", "utf-16-be"):
+        if encoding.startswith("utf-16") and len(raw) % 2:
+            continue
+        try:
+            text = raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if _plausible_text(text):
+            candidates.append((encoding, text))
+    if not candidates:
+        return None
+
+    gbk = next((text for enc, text in candidates if enc == "gbk"), None)
+    best_enc, best_text = max(candidates, key=lambda item: _text_score(item[1]))
+    best_score = _text_score(best_text)
+    if gbk is not None:
+        gbk_score = _text_score(gbk)
+        if best_enc.startswith("utf-16") and best_score > gbk_score + 0.2:
+            return best_text
+        return gbk if gbk_score > 0.2 else (best_text if best_score > 0.2 else None)
+    return best_text if best_score > 0.2 else None
 
 
 def _read_plain(path: Path) -> str | None:
@@ -79,23 +157,35 @@ def _read_plain(path: Path) -> str | None:
             raw = path.read_bytes()
     except OSError as exc:
         raise RuntimeError(f"读取失败：{exc}") from exc
+    if truncated and len(raw) % 2:
+        # 截断可能把 UTF-16 的最后一个字符切成半个；去掉半个字节再做探测
+        raw = raw[:-1]
 
     encoding = _detect_encoding(raw)
     if encoding:
         try:
             text = raw.decode(encoding, "ignore")
-            return text + _TRUNCATED_NOTE if truncated else text
         except LookupError:
-            pass
+            text = None
+        if text is not None:
+            has_bom = raw.startswith((b"\xff\xfe", b"\xfe\xff",
+                                      b"\x00\x00\xfe\xff"))
+            # 无 BOM 的 UTF-16 是猜的：猜出来的结果不像正常文本就宁可放弃
+            if has_bom or not encoding.startswith("utf-16") \
+                    or _plausible_text(text):
+                return text + _TRUNCATED_NOTE if truncated else text
 
-    for candidate in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(candidate)
-            return text + _TRUNCATED_NOTE if truncated else text
-        except (UnicodeDecodeError, LookupError):
-            continue
-    log.info("无法识别文本编码，跳过索引：%s", path.name)
-    return None
+    try:
+        text = raw.decode("utf-8")
+        return text + _TRUNCATED_NOTE if truncated else text
+    except (UnicodeDecodeError, LookupError):
+        pass
+
+    text = _decode_unknown(raw)
+    if text is None:
+        log.info("无法识别文本编码，跳过索引：%s", path.name)
+        return None
+    return text + _TRUNCATED_NOTE if truncated else text
 
 
 def _read_pdf(path: Path) -> str:

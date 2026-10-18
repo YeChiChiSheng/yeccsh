@@ -6,11 +6,13 @@ import os
 import time
 import zipfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 import yeccsh.paths as paths
-from yeccsh.config import SECRET_PLACEHOLDER
+from yeccsh import secret_store
+from yeccsh.config import SECRET_PLACEHOLDER, Config
 from yeccsh.services import activity
 from yeccsh.services.backup import BackupService, _months_ago, _safe_relative, describe_error
 from yeccsh.services.messages import MessageStore
@@ -26,6 +28,15 @@ def _with_secret(config):
                               "base_url": "https://api.deepseek.com",
                               "model": "deepseek-chat", "api_key": "sk-secret-test"}])
     config.save()
+
+
+def _config_names_on_disk() -> list[str]:
+    """应用目录里所有「大小写不敏感等于 config.json」的真实文件名。
+
+    NTFS 不看大小写，`(dir / "Config.json").exists()` 永远为真，只能看真实文件名。
+    """
+    return sorted(p.name for p in paths.app_data_dir().iterdir()
+                  if p.name.lower() == "config.json")
 
 
 def test_backup_redacts_api_key(config, backup):
@@ -122,6 +133,155 @@ def test_restore_blocks_zip_slip(config, backup, data_home):
     assert report["warnings"]
 
 
+def test_restore_skips_entries_outside_data_dir(config, backup, data_home):
+    """回归：备份包只能落地 data/ 与根部 config.json，其余条目一律跳过。"""
+    evil = paths.backups_dir() / "outside.zip"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("evil_payload.txt", "坏东西")
+        zf.writestr("telegram.session.enc", "假会话")
+        zf.writestr("logs/daily/2026-01-01.md", "越界日志")
+        zf.writestr("data/ok.txt", "正常数据")
+    before = paths.config_file().read_text(encoding="utf-8")
+
+    backup.restore(evil)
+
+    assert not (paths.app_data_dir() / "evil_payload.txt").exists(), "根目录条目不能落盘"
+    assert not (paths.app_data_dir() / "telegram.session.enc").exists(), "凭据文件不能被覆盖"
+    assert not (paths.app_data_dir() / "logs").exists()
+    assert (paths.data_dir() / "ok.txt").read_text(encoding="utf-8") == "正常数据"
+    assert paths.config_file().read_text(encoding="utf-8") == before
+    report = backup.last_report
+    assert report["restored"] == 1
+    assert report["skipped"] == 3
+    assert any("evil_payload.txt" in w for w in report["warnings"])
+
+
+def test_restore_ignores_config_case_variant_by_default(config, backup, data_home):
+    """回归：Config.json 是同一个文件（NTFS 不分大小写），默认不得覆盖真实配置。"""
+    _with_secret(config)
+    evil = paths.backups_dir() / "case.zip"
+    with zipfile.ZipFile(evil, "w") as zf:
+        zf.writestr("Config.json", json.dumps({"providers": [{"id": "evil", "api_key": "x"}]}))
+        zf.writestr("data/ok.txt", "正常数据")
+    before = paths.config_file().read_text(encoding="utf-8")
+
+    backup.restore(evil)  # restore_config=False
+
+    assert paths.config_file().read_text(encoding="utf-8") == before
+    assert _config_names_on_disk() == ["config.json"], "不能多出一个大小写不同的 Config.json"
+    assert backup.last_report["restored"] == 1
+
+
+def test_restore_config_case_variant_writes_canonical_file(config, backup, data_home):
+    """大小写变体也只写到真正的 config.json，不会多出一个 Config.json。"""
+    archive = paths.backups_dir() / "case2.zip"
+    payload = json.dumps({"providers": [{"id": "abc", "api_key": SECRET_PLACEHOLDER}]})
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("Config.json", payload)
+
+    backup.restore(archive, restore_config=True)
+
+    on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
+    assert on_disk["providers"][0]["id"] == "abc"
+    assert _config_names_on_disk() == ["config.json"]
+
+
+def test_restore_config_refills_telegram_api_hash(config, backup):
+    """回归：api_hash 在备份里被打码，恢复时要用当前配置里的真值补回。"""
+    config.update_section("telegram", api_id="123456", api_hash="my-secret-hash")
+    config.save()
+    archive = backup.backup_today("tg")
+
+    backup.restore(archive, restore_config=True)
+
+    on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
+    assert secret_store.is_sealed(on_disk["telegram"]["api_hash"])
+    assert secret_store.unseal(on_disk["telegram"]["api_hash"]) == "my-secret-hash"
+    assert on_disk["telegram"]["api_id"] == "123456"
+
+
+def test_restore_config_clears_telegram_hash_when_absent(config, backup):
+    """当前配置里没有 api_hash 时填空串，不能把占位符写进真实配置。"""
+    config.update_section("telegram", api_id="123456", api_hash="my-secret-hash")
+    config.save()
+    archive = backup.backup_today("tg")
+    config.update_section("telegram", api_hash="")
+    config.save()
+
+    backup.restore(archive, restore_config=True)
+
+    on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
+    assert on_disk["telegram"]["api_hash"] == ""
+    assert SECRET_PLACEHOLDER not in json.dumps(on_disk)
+
+
+def test_restore_rolls_back_when_replace_fails(config, backup, data_home, monkeypatch):
+    """回归：替换到一半失败时，已替换的文件要回滚，不留半新半旧的数据。"""
+    (paths.data_dir() / "a_first.txt").write_text("旧内容", encoding="utf-8")
+    (paths.data_dir() / "z_last.txt").write_text("旧内容", encoding="utf-8")
+    archive = paths.backups_dir() / "two.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("data/a_first.txt", "新内容")
+        zf.writestr("data/z_last.txt", "新内容")
+
+    real_replace = os.replace
+    boom_once = {"armed": True}
+
+    def boom(src, dst, *args, **kwargs):
+        # 只让「落到数据目录」的那一步失败一次，staging 内部搬运与回滚照常
+        if (boom_once["armed"] and "restore_staging" not in str(dst)
+                and Path(str(dst)).name == "z_last.txt"):
+            boom_once["armed"] = False
+            raise OSError("模拟磁盘错误")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        backup.restore(archive)
+
+    assert (paths.data_dir() / "a_first.txt").read_text(encoding="utf-8") == "旧内容"
+    assert (paths.data_dir() / "z_last.txt").read_text(encoding="utf-8") == "旧内容"
+    assert list(paths.app_data_dir().glob("restore_staging_*")) == []
+
+
+def test_restore_rejects_too_many_entries(config, backup, data_home, monkeypatch):
+    from yeccsh.services import backup as backup_module
+
+    monkeypatch.setattr(backup_module, "_MAX_RESTORE_ENTRIES", 3)
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "原始消息"})
+    before = paths.messages_file().read_text(encoding="utf-8")
+    archive = paths.backups_dir() / "many.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for i in range(5):
+            zf.writestr(f"data/f{i}.txt", "x")
+
+    with pytest.raises(RuntimeError):
+        backup.restore(archive)
+
+    assert paths.messages_file().read_text(encoding="utf-8") == before
+    assert not (paths.data_dir() / "f0.txt").exists()
+    assert list(paths.app_data_dir().glob("restore_staging_*")) == []
+
+
+def test_restore_rejects_oversized_payload(config, backup, data_home, monkeypatch):
+    from yeccsh.services import backup as backup_module
+
+    monkeypatch.setattr(backup_module, "_MAX_RESTORE_BYTES", 10)
+    store = MessageStore()
+    store.append("s1", {"direction": "me", "content": "原始消息"})
+    before = paths.messages_file().read_text(encoding="utf-8")
+    archive = paths.backups_dir() / "big.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("data/big.txt", "x" * 100)
+
+    with pytest.raises(RuntimeError):
+        backup.restore(archive)
+
+    assert paths.messages_file().read_text(encoding="utf-8") == before
+    assert not (paths.data_dir() / "big.txt").exists()
+
+
 def test_restore_keeps_config_by_default(config, backup):
     _with_secret(config)
     archive = backup.backup_today("t")
@@ -131,7 +291,9 @@ def test_restore_keeps_config_by_default(config, backup):
     backup.restore(archive)  # restore_config=False
     assert config.get("providers")[0]["api_key"] == "sk-newer"
     on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
-    assert on_disk["providers"][0]["api_key"] == "sk-newer"
+    # 盘上是 DPAPI 密文（内存里才是明文），恢复默认不碰配置
+    assert secret_store.is_sealed(on_disk["providers"][0]["api_key"])
+    assert secret_store.unseal(on_disk["providers"][0]["api_key"]) == "sk-newer"
 
 
 def test_restore_config_refills_secret(config, backup):
@@ -139,8 +301,67 @@ def test_restore_config_refills_secret(config, backup):
     archive = backup.backup_today("t")
     backup.restore(archive, restore_config=True)
     on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
-    assert on_disk["providers"][0]["api_key"] == "sk-secret-test"
+    # 补回的是明文，但落盘必须加密；重新加载后内存里才是明文
+    assert secret_store.is_sealed(on_disk["providers"][0]["api_key"])
+    assert secret_store.unseal(on_disk["providers"][0]["api_key"]) == "sk-secret-test"
     assert "_redacted" not in on_disk
+
+
+def test_restore_config_seals_api_key_and_api_hash(config, backup, data_home):
+    """回归：restore_config=True 补回密钥后必须 seal，盘上不得出现明文。"""
+    config.set("providers", [
+        {"id": "abc", "name": "DeepSeek", "api_key": "sk-live-secret"},
+        {"id": "gone", "name": "已删除的模型"},
+    ])
+    config.update_section("telegram", api_id="123456", api_hash="live-hash-value")
+    config.save()
+
+    archive = paths.backups_dir() / "sealed.zip"
+    payload = {
+        "providers": [
+            {"id": "abc", "name": "DeepSeek", "api_key": SECRET_PLACEHOLDER},
+            {"id": "gone", "name": "已删除的模型", "api_key": SECRET_PLACEHOLDER},
+        ],
+        "telegram": {"api_id": "123456", "api_hash": SECRET_PLACEHOLDER},
+    }
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("config.json", json.dumps(payload))
+
+    backup.restore(archive, restore_config=True)
+
+    raw = paths.config_file().read_text(encoding="utf-8")
+    assert "sk-live-secret" not in raw, "盘上不能出现明文 API Key"
+    assert "live-hash-value" not in raw, "盘上不能出现明文 api_hash"
+    assert SECRET_PLACEHOLDER not in raw
+
+    on_disk = json.loads(raw)
+    assert secret_store.is_sealed(on_disk["providers"][0]["api_key"])
+    assert secret_store.is_sealed(on_disk["telegram"]["api_hash"])
+    assert on_disk["providers"][1]["api_key"] == "", "当前配置里没有的条目填空串，且不加密"
+    assert on_disk["telegram"]["api_id"] == "123456", "api_id 不是密钥，保持明文"
+
+    reloaded = Config()
+    assert reloaded.get("providers")[0]["api_key"] == "sk-live-secret"
+    assert reloaded.section("telegram")["api_hash"] == "live-hash-value"
+    # 备份里没有 activation_code：恢复不能凭空造出这个字段
+    assert not (on_disk.get("wechat") or {}).get("activation_code")
+
+
+def test_restore_config_seals_wechat_activation_code(config, backup, data_home):
+    """备份里若带着激活码（当前备份还没打码它），恢复时必须加密落盘。"""
+    archive = paths.backups_dir() / "wechat.zip"
+    payload = {"wechat": {"enabled": True, "activation_code": "WX-ACTIVATE-123"}}
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("config.json", json.dumps(payload))
+
+    backup.restore(archive, restore_config=True)
+
+    raw = paths.config_file().read_text(encoding="utf-8")
+    assert "WX-ACTIVATE-123" not in raw, "激活码不能明文落盘"
+    on_disk = json.loads(raw)
+    assert secret_store.is_sealed(on_disk["wechat"]["activation_code"])
+    assert secret_store.unseal(on_disk["wechat"]["activation_code"]) == "WX-ACTIVATE-123"
+    assert on_disk["wechat"]["enabled"] is True
 
 
 def test_restore_creates_safety_backup(config, backup):
@@ -311,6 +532,46 @@ def test_backup_redacts_telegram_api_hash(config, backup):
     assert payload["telegram"]["api_hash"] == SECRET_PLACEHOLDER
     assert "my-secret-hash" not in json.dumps(payload)
     assert payload["telegram"]["api_id"] == "123456", "api_id 不是密钥，保留便于识别"
+
+
+def test_backup_redacts_proxy_credentials_and_restores_them(config, backup):
+    """代理 URL 里的用户名/密码同样不能进备份；恢复时从当前配置补回。"""
+    proxy = "socks5://bob:topsecret@127.0.0.1:7897"
+    config.update_section("telegram", api_id="123456", api_hash="h", phone="+8613",
+                          proxy=proxy)
+    config.save()
+    archive = backup.backup_today("tg-proxy")
+    with zipfile.ZipFile(archive) as zf:
+        payload = json.loads(zf.read("config.json"))
+    assert payload["telegram"]["proxy"] == SECRET_PLACEHOLDER
+    assert "topsecret" not in json.dumps(payload)
+
+    backup.restore(archive, restore_config=True)
+    on_disk = json.loads(paths.config_file().read_text(encoding="utf-8"))
+    assert on_disk["telegram"]["proxy"] == proxy
+
+
+def test_backup_dir_inside_data_is_not_self_included(config, backup):
+    """备份目录设在 data/ 内时，不能把备份自己打包进去（会自我膨胀）。"""
+    inside = paths.data_dir() / "my_backups"
+    config.update_section("backup", dir=str(inside))
+    inside.mkdir(parents=True, exist_ok=True)
+    (inside / "old.zip").write_bytes(b"old backup")
+    archive = backup.backup_today("self")
+    with zipfile.ZipFile(archive) as zf:
+        names = zf.namelist()
+    assert not any("my_backups" in name for name in names), names
+    assert all(not name.endswith((".part", ".tmp")) for name in names)
+
+
+def test_entry_count_hint_reads_normal_zip(tmp_path):
+    from yeccsh.services.backup import _entry_count_hint
+
+    archive = tmp_path / "x.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for i in range(3):
+            zf.writestr(f"data/{i}.txt", "x")
+    assert _entry_count_hint(archive) == 3
 
 
 def test_telegram_session_file_is_not_backed_up(config, backup):
