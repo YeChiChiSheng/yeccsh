@@ -4,3 +4,29 @@ __pycache__/
 *.pyo
 wxauto_logs/
 *.zip
+
+# --- 打包 / 发行版产物（PyInstaller）---
+# dist/ 整个忽略；build/ 只忽略 PyInstaller 的工作目录，保留我们的打包脚本
+dist/
+build/*
+!build/*.spec
+!build/*.ps1
+!build/*.txt
+
+# --- 工具与 IDE 缓存 ---
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.idea/
+.vscode/
+
+# --- 运行时杂项 ---
+logs/
+*.log
+*.tmp
+*.bad-*.json
+
+# --- 代码签名证书（绝不入仓） ---
+*.pfx
+*.p12
+*.cer

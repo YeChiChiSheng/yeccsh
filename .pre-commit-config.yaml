@@ -1,0 +1,22 @@
+# 提交前检查：只做低风险的 lint 修复与文件卫生，不改代码语义。
+#   pip install -r requirements-dev.txt
+#   pre-commit install
+#   pre-commit run --all-files
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.1
+    hooks:
+      # 只跑 lint 修复；不跑 ruff format，避免一次提交里大范围重排
+      - id: ruff
+        name: ruff check --fix
+        args: [--fix]
+        types_or: [python, pyi]
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-added-large-files
+        args: [--maxkb=2000]

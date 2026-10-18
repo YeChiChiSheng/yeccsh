@@ -1,0 +1,10 @@
+* text=auto
+
+# Windows 脚本必须保持 CRLF，否则 cmd.exe / PowerShell 5 可能解析异常
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制资源不要做换行符转换
+*.ico binary
+*.png binary
+*.zip binary

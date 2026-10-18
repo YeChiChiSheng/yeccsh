@@ -1,0 +1,8 @@
+# 打包（发行版构建）依赖 —— 只在构建机 / CI 使用，运行应用本身不需要
+#   pip install -r requirements-build.txt
+#   pyinstaller build/yeccsh.spec --noconfirm --clean
+#
+# PyInstaller 6.11 起正式支持 Python 3.13；钉住版本避免构建结果漂移
+pyinstaller==6.11.1
+# PyInstaller 社区钩子：提供 PySide6 / telethon 等库的收集规则
+pyinstaller-hooks-contrib>=2025.1

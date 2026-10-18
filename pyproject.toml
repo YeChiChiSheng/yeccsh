@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yeccsh"
+dynamic = ["version"]
+description = "类 OpenClaw 的个人 AI Agent 桌面应用（Windows）：Agent 对话 + 本地工具调用 + 微信消息接入 + 知识库 + 工作日志"
+readme = "README.md"
+requires-python = ">=3.13"
+license = { text = "MIT" }
+authors = [{ name = "yeccsh contributors" }]
+keywords = ["desktop", "ai-agent", "pyside6", "wechat", "telegram", "knowledge-base"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Desktop Environment",
+]
+dependencies = [
+    "PySide6==6.11.2",
+    "APScheduler==3.11.3",
+    "pypdf==6.21.0",
+    "python-docx==1.2.0",
+    "openpyxl==3.1.5",
+    "python-pptx==1.0.2",
+    "telethon==1.45.0",
+    "python-socks==3.1.1",
+    "PySocks==1.7.1",
+    "pywin32==312",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "pytest-qt==4.5.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+yeccsh = "app:main"
+
+[tool.setuptools]
+py-modules = ["app"]
+
+[tool.setuptools.packages.find]
+include = ["yeccsh*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "yeccsh.__version__" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+# 只保留最小安全集：语法错误、未定义名字、未使用导入/变量之外的一律不报。
+select = ["E9", "F63", "F7", "F82"]
