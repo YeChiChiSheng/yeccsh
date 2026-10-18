@@ -28,7 +28,10 @@ log = logging.getLogger(__name__)
 CLI_NAME = "wxautox4"
 MODULE_CANDIDATES = ("wxautox4", "wxauto4")
 
-NOT_INSTALLED = "未安装 wxautox4：请先到 https://wxauto.org/ 安装，并购买激活码套餐"
+NOT_INSTALLED = (
+    "未安装 wxautox4：请先到 https://wxauto.org/ 安装并购买激活码套餐。"
+    "如果已安装但本软件检测不到，请在命令行运行：wxautox4 auth activate <激活码>"
+)
 
 # Windows 下起子进程时不弹黑框（其它平台没有这个常量）
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
