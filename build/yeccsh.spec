@@ -44,8 +44,9 @@ hiddenimports = [
     if importlib.util.find_spec(name) is not None
 ]
 
-# 测试代码不进发行版
-excludes = ["tests", "pytest", "pytest_qt", "_pytest"]
+# 测试代码不进发行版；wxauto/wxautox4 是可选组件（Plus 版商业授权，不能随包分发）
+excludes = ["tests", "pytest", "pytest_qt", "_pytest",
+            "wxauto", "wxauto4", "wxautox4"]
 
 a = Analysis(
     [os.path.join(ROOT, "app.py")],
