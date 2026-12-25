@@ -27,7 +27,7 @@
   - `wechat.py` 微信监听与文件入库、`fonts.py` 系统字体枚举
 - 基础设施：`yeccsh/paths.py`、`config.py`、`logging_setup.py`，
   `secret_store.py`（DPAPI 加解密封装，落盘 `dpapi:<base64>` / 退回 `plain:<原文>`）
-- 测试：`tests/`（588 个用例，`pytest.ini` 配置 `pythonpath=.`）
+- 测试：`tests/`（649 个用例，`pytest.ini` 配置 `pythonpath=.`）
 
 ## 数据位置
 - 配置 / 知识库 / 消息 / 备份：`%APPDATA%\yeccsh`
@@ -50,7 +50,7 @@
 - 诊断包（`services/diagnostics.py`）：设置 → 数据设置 → 导出诊断包，zip 含 `environment.txt`、
   `config.redacted.json`（密钥清空 + 二次脱敏）、脱敏后的 `logs/*.log`、`manifest.txt`；
   不含消息/知识库/备份/图片
-- 窗口标题与托盘提示显示版本号（`0.1.0`）
+- 窗口标题与托盘提示显示版本号（`0.1.1`）
 - Agent 对话：多轮上下文 + 流式 + 知识库注入 + **工具调用循环**
 - Agent 工具：
   - 只读（默认开）`list_dir` `read_file` `search_knowledge` `list_projects` `recent_activity`

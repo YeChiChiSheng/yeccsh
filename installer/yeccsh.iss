@@ -9,7 +9,7 @@
 ;   - 卸载只删除安装目录与快捷方式；用户数据（%APPDATA%\yeccsh 及自定义存储目录）一律保留
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #define AppName "yeccsh"

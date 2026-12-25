@@ -11,6 +11,7 @@ import urllib.error
 import pytest
 from PySide6.QtCore import QObject, Signal
 
+from yeccsh import __version__
 from yeccsh.services import update as update_service
 from yeccsh.services.update import (
     EMPTY_REPO_ERROR,
@@ -307,7 +308,7 @@ def test_display_page_shows_new_version(display_page, config, monkeypatch):
     page.check_btn.click()
 
     assert config.section("update")["repo"] == "owner/yeccsh"
-    assert page._update_checker.calls == [("0.1.0", "owner/yeccsh")]
+    assert page._update_checker.calls == [(__version__, "owner/yeccsh")]
     assert "发现新版本 0.2.0" in page.status_label.text()
     assert page.check_btn.isEnabled() is True
     assert shown == [("0.2.0", "0.1.0", "https://github.com/owner/yeccsh/releases")]
@@ -343,5 +344,5 @@ def test_display_page_empty_repo_shows_hint(display_page):
     page._update_checker.result = {"available": False, "current": "0.1.0", "latest": "",
                                    "url": "", "error": EMPTY_REPO_ERROR}
     page.check_btn.click()
-    assert page._update_checker.calls == [("0.1.0", "")]
+    assert page._update_checker.calls == [(__version__, "")]
     assert page.status_label.text() == EMPTY_REPO_ERROR
