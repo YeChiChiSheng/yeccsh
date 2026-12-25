@@ -1,4 +1,4 @@
-"""设置对话框：显示设置 / 数据设置 / 模型设置 / 技能 / 工作台。"""
+"""设置对话框与各项设置页。"""
 from __future__ import annotations
 
 import logging
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QToolButton,
@@ -66,7 +67,7 @@ class DisplayPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        theme_group = QGroupBox("主题颜色")
+        theme_group = QGroupBox("外观")
         tg = QHBoxLayout(theme_group)
         self.dark_rb = QRadioButton("深色")
         self.light_rb = QRadioButton("浅色")
@@ -75,12 +76,12 @@ class DisplayPage(QWidget):
         tg.addStretch(1)
         layout.addWidget(theme_group)
 
-        font_group = QGroupBox("字体设置（读取系统已安装字体）")
+        font_group = QGroupBox("界面字体")
         fg = QVBoxLayout(font_group)
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("字体："))
         self.font_btn = QToolButton()
-        self.font_btn.setPopupMode(QToolButton.MenuButtonPopup)
+        self.font_btn.setPopupMode(QToolButton.InstantPopup)
         self.font_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.font_menu = QMenu(self.font_btn)
         self.font_menu.aboutToShow.connect(self._rebuild_font_menu)
@@ -94,7 +95,8 @@ class DisplayPage(QWidget):
         self.size_spin.setRange(5, 20)
         self.size_spin.setSuffix(" 磅")
         self.size_spin.setButtonSymbols(QSpinBox.NoButtons)
-        self.apply_font_btn = QPushButton("应用到整个软件")
+        self.apply_font_btn = QPushButton("应用字体")
+        self.apply_font_btn.setObjectName("primary")
         row2.addWidget(self.size_spin)
         row2.addStretch(1)
         row2.addWidget(self.apply_font_btn)
@@ -126,13 +128,13 @@ class DisplayPage(QWidget):
         self._update_checker = UpdateChecker(self)
         self._update_checker.finished.connect(self._on_update_result)
 
+        self.load()
         self.dark_rb.toggled.connect(self._on_theme_toggled)
         self.light_rb.toggled.connect(self._on_theme_toggled)
         self.apply_font_btn.clicked.connect(self._apply_font)
         self.check_btn.clicked.connect(self._check_update)
         self.repo_edit.editingFinished.connect(self._on_repo_changed)
         self.check_on_start.toggled.connect(self._on_check_on_start)
-        self.load()
 
     def _update_font_btn(self) -> None:
         self.font_btn.setText(font_service.display_name(self._pending_family))
@@ -415,6 +417,7 @@ class DataPage(QWidget):
         lg.addLayout(btn_row)
         layout.addWidget(list_group, 1)
 
+        self.load()
         self.backup_btn.clicked.connect(self._do_backup)
         self.restore_btn.clicked.connect(self._do_restore)
         self.export_btn.clicked.connect(self._do_export)
@@ -437,7 +440,6 @@ class DataPage(QWidget):
         self.clock_fix_btn.clicked.connect(self._do_fix_system_time)
         self.activation_save_btn.clicked.connect(self._do_activate)
         self.license_notice_btn.clicked.connect(self._show_license_notice)
-        self.load()
         self._start_license_check()
 
     def _update_backup_cfg(self, **kw) -> None:
@@ -914,9 +916,9 @@ class ModelsPage(QWidget):
         self.save_btn.clicked.connect(self._save)
         self.test_btn.clicked.connect(self._test)
         self.type_combo.currentIndexChanged.connect(self._on_type_change)
+        self.load()
         self.stream_cb.toggled.connect(self._on_stream_toggled)
         self.history_spin.valueChanged.connect(self._on_history_changed)
-        self.load()
 
     def _providers(self) -> list[dict]:
         return self.config.get("providers") or []
@@ -1174,10 +1176,7 @@ class StatusPage(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
 
         head = QHBoxLayout()
-        title = QLabel("工作台")
-        title.setObjectName("sectionTitle")
         refresh = QPushButton("刷新状态")
-        head.addWidget(title)
         head.addStretch(1)
         head.addWidget(refresh)
         layout.addLayout(head)
@@ -1304,6 +1303,18 @@ class StatusPage(QWidget):
             label.setText(text)
 
 
+class _SettingsStack(QStackedWidget):
+    """只按当前页计算滚动范围，避免较长的数据页撑开其他页面。"""
+
+    def minimumSizeHint(self):
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page else super().minimumSizeHint()
+
+    def heightForWidth(self, width):
+        page = self.currentWidget()
+        return page.heightForWidth(width) if page else -1
+
+
 class SettingsDialog(QDialog):
     PAGES = [
         ("display", "显示设置"),
@@ -1326,14 +1337,34 @@ class SettingsDialog(QDialog):
         # 恢复备份等会改动磁盘数据的操作会把它置为 True，主窗口据此重载缓存
         self.data_changed = False
         self.setWindowTitle("设置")
-        self.resize(820, 640)
+        self.resize(920, 640)
 
         layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
         self.nav = QListWidget()
-        self.nav.setFixedWidth(140)
-        self.stack = QStackedWidget()
-        layout.addWidget(self.nav)
-        layout.addWidget(self.stack, 1)
+        self.nav.setObjectName("settingsNav")
+        self.nav.setAccessibleName("设置分类")
+        self.nav.setMinimumWidth(160)
+        self.nav.setMaximumWidth(220)
+        layout.addWidget(self.nav, 1)
+
+        detail = QVBoxLayout()
+        detail.setContentsMargins(8, 20, 8, 8)
+        detail.setSpacing(0)
+        title = QLabel()
+        title.setObjectName("pageTitle")
+        title.setContentsMargins(16, 0, 16, 0)
+        detail.addWidget(title)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.viewport().setAutoFillBackground(False)
+        self.stack = _SettingsStack()
+        scroll.setWidget(self.stack)
+        self.stack.setAutoFillBackground(False)
+        detail.addWidget(scroll, 1)
+        layout.addLayout(detail, 4)
 
         context = {
             "backup": backup, "app": app, "wechat": wechat, "knowledge": knowledge,
@@ -1345,8 +1376,15 @@ class SettingsDialog(QDialog):
             self.nav.addItem(label)
             self.stack.addWidget(self._build_page(key, context))
 
-        self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
-        self.stack.currentChanged.connect(lambda i: self.nav.setCurrentRow(i))
+        def show_page(index: int) -> None:
+            self.stack.setCurrentIndex(index)
+            title.setText(self.PAGES[index][1])
+            self.stack.updateGeometry()
+            scroll.verticalScrollBar().setValue(0)
+            scroll.horizontalScrollBar().setValue(0)
+
+        self.nav.currentRowChanged.connect(show_page)
+        self.stack.currentChanged.connect(self.nav.setCurrentRow)
         self.select_page(page)
 
     def _mark_data_changed(self) -> None:
@@ -1393,14 +1431,14 @@ class SettingsDialog(QDialog):
 
 
 TOOL_HINTS = {
-    "list_dir": "列出工作目录内的文件与子目录（只读）",
-    "read_file": "读取工作目录内的文本文件（只读，单文件上限 1 MB / 8000 字）",
-    "search_knowledge": "在知识库里检索文档（只读）",
-    "list_projects": "查看项目与话题数量（只读）",
-    "recent_activity": "查看最近几天的活动记录（只读）",
-    "write_file": "写入/追加文件 —— 每次执行前都会弹窗确认",
-    "run_command": "执行命令行 —— 每次执行前都会弹窗确认，超时 30 秒",
-    "send_wechat_message": "通过微信发消息 —— 每次执行前都会弹窗确认，会真的发出去",
+    "list_dir": "列出文件与子目录",
+    "read_file": "读取文本（最大 1 MB，最多 8000 字）",
+    "search_knowledge": "检索知识库文档",
+    "list_projects": "查看项目与话题数量",
+    "recent_activity": "查看近期活动记录",
+    "write_file": "写入或追加文件",
+    "run_command": "执行命令（30 秒超时）",
+    "send_wechat_message": "发送微信消息",
 }
 
 _READ_TOOLS = ["list_dir", "read_file", "search_knowledge", "list_projects", "recent_activity"]
@@ -1417,12 +1455,9 @@ class ToolsPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        intro = QLabel(
-            "开启后，模型可以主动调用工具查看你的本地文件与知识库。"
-            "文件类工具只能在工作目录内操作；有副作用的工具每次执行前都会弹窗确认。"
-        )
+        intro = QLabel("开启后，模型可以主动使用你选中的工具。文件读写仅限工作目录。")
         intro.setWordWrap(True)
-        intro.setObjectName("sectionTitle")
+        intro.setObjectName("hint")
         layout.addWidget(intro)
 
         self.enabled_cb = QCheckBox("允许 Agent 调用工具")
@@ -1437,9 +1472,9 @@ class ToolsPage(QWidget):
             self.read_boxes[name] = box
         layout.addWidget(read_group)
 
-        write_group = QGroupBox("有副作用的工具（每次都要确认）")
+        write_group = QGroupBox("每次执行前都需确认")
         write_layout = QVBoxLayout(write_group)
-        warn = QLabel("这些操作会真实改变你的电脑或发出消息，确认用途后再开启。")
+        warn = QLabel("这些操作会修改文件或发出消息。命令可以访问工作目录之外的内容。")
         warn.setObjectName("hint")
         warn.setWordWrap(True)
         write_layout.addWidget(warn)
@@ -1454,7 +1489,7 @@ class ToolsPage(QWidget):
         form = QFormLayout(form_group)
         dir_row = QHBoxLayout()
         self.workdir_edit = QLineEdit()
-        self.workdir_edit.setPlaceholderText(f"默认 {Path.home()}")
+        self.workdir_edit.setPlaceholderText(f"默认 {paths.app_data_dir() / 'agent_workdir'}")
         browse = QPushButton("浏览…")
         dir_row.addWidget(self.workdir_edit, 1)
         dir_row.addWidget(browse)
@@ -1468,13 +1503,13 @@ class ToolsPage(QWidget):
         layout.addWidget(form_group)
         layout.addStretch(1)
 
+        self.load()
         self.enabled_cb.toggled.connect(self._on_enabled)
         for name, box in {**self.read_boxes, **self.write_boxes}.items():
             box.toggled.connect(lambda checked, n=name: self._on_tool_toggled(n, checked))
         self.workdir_edit.editingFinished.connect(self._on_workdir)
         self.rounds_spin.valueChanged.connect(self._on_rounds)
         browse.clicked.connect(self._choose_workdir)
-        self.load()
 
     # ---- 载入 / 保存 ----------------------------------------------------
     def load(self) -> None:

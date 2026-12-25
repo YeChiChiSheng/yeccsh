@@ -6,8 +6,10 @@ import logging
 import threading
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextFormat, QTextImageFormat,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -22,6 +24,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QSystemTrayIcon,
     QTextEdit,
@@ -42,6 +46,7 @@ from ..services.scheduler import TaskScheduler
 from ..services.tools import ToolApproval, build_registry
 from ..services.wechat import WeChatService
 from .settings_dialog import SettingsDialog
+from .theme import get_palette, symbol
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +99,7 @@ class MainWindow(QWidget):
         # 当前视图里是否已经渲染了本轮流式内容（切话题/重绘后必须复位）
         self._stream_rendered = False
         self._current_session_id: str | None = None
+        self._message_styles = self._build_message_styles()
 
         self._quitting = False
         self._tray_notified = False
@@ -108,7 +114,7 @@ class MainWindow(QWidget):
 
         self.setWindowTitle(f"yeccsh {__version__}")
         self.setObjectName("mainWindow")
-        self.resize(1080, 700)
+        self.resize(1120, 740)
 
         self._chat_reply.connect(self._append_reply)
         self._chat_delta.connect(self._on_chat_delta)
@@ -129,7 +135,10 @@ class MainWindow(QWidget):
         self.splitter = QSplitter(Qt.Horizontal)
         self.splitter.addWidget(self._build_sidebar())
         self.splitter.addWidget(self._build_content())
-        self.splitter.setSizes([280, 800])
+        self.splitter.setHandleWidth(1)
+        self.splitter.setCollapsible(1, False)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([286, 834])
         root.addWidget(self.splitter, 1)
 
         self._group = QButtonGroup(self)
@@ -147,7 +156,6 @@ class MainWindow(QWidget):
 
         self._refresh_projects()
         self._refresh_model_label()
-        self._reload_docs()
         self._init_wechat_async()
         self._update_wechat_status()
         self._maybe_announce_tools()
@@ -165,28 +173,39 @@ class MainWindow(QWidget):
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("topBar")
-        bar.setFixedHeight(48)
         h = QHBoxLayout(bar)
-        h.setContentsMargins(12, 0, 12, 0)
-        h.setSpacing(6)
+        h.setContentsMargins(20, 8, 16, 8)
+        h.setSpacing(8)
 
+        mark = QLabel()
+        mark.setPixmap(self.windowIcon().pixmap(QSize(30, 30), self.devicePixelRatioF()))
+        h.addWidget(mark)
         logo = QLabel("yeccsh")
         logo.setObjectName("logo")
         h.addWidget(logo)
-        h.addSpacing(16)
+        h.addSpacing(14)
 
+        self.projects_scroll = QScrollArea()
+        self.projects_scroll.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.projects_scroll.setFrameShape(QFrame.NoFrame)
+        self.projects_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.projects_scroll.viewport().setAutoFillBackground(False)
+        self.projects_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.project_container = QWidget()
         self.project_layout = QHBoxLayout(self.project_container)
         self.project_layout.setContentsMargins(0, 0, 0, 0)
         self.project_layout.setSpacing(4)
-        h.addWidget(self.project_container)
+        self.projects_scroll.setWidget(self.project_container)
+        self.project_container.setAutoFillBackground(False)
+        h.addWidget(self.projects_scroll, 1)
 
         self.add_project_btn = QToolButton()
-        self.add_project_btn.setText("＋")
+        self.add_project_btn.setIcon(symbol("plus"))
+        self.add_project_btn.setAccessibleName("新建工作项目")
         self.add_project_btn.setToolTip("新建工作项目")
         h.addWidget(self.add_project_btn)
 
-        h.addStretch(1)
+        h.addStretch()
 
         self.clock = QLabel()
         self.clock.setObjectName("clock")
@@ -194,16 +213,13 @@ class MainWindow(QWidget):
         h.addSpacing(8)
 
         self.settings_btn = QToolButton()
-        self.settings_btn.setText("⚙ 设置")
+        self.settings_btn.setText("设置")
+        self.settings_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.settings_btn.setIcon(symbol("settings"))
         self.settings_btn.setToolTip("设置")
         menu = QMenu(self.settings_btn)
-        menu.addAction("显示设置", lambda: self.open_settings("display"))
-        menu.addAction("数据设置", lambda: self.open_settings("data"))
-        menu.addAction("模型设置", lambda: self.open_settings("models"))
-        menu.addAction("Agent 工具", lambda: self.open_settings("tools"))
-        menu.addAction("技能", lambda: self.open_settings("skills"))
-        menu.addSeparator()
-        menu.addAction("工作台", lambda: self.open_settings("status"))
+        for key, label in SettingsDialog.PAGES:
+            menu.addAction(label, lambda checked=False, page=key: self.open_settings(page))
         self.settings_btn.setMenu(menu)
         self.settings_btn.setPopupMode(QToolButton.InstantPopup)
         h.addWidget(self.settings_btn)
@@ -213,105 +229,144 @@ class MainWindow(QWidget):
 
     # ---------- 侧栏 ------------------------------------------------------
     def _build_sidebar(self) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(8, 8, 8, 8)
-        v.setSpacing(6)
-
-        head = QHBoxLayout()
-        title = QLabel("话题")
-        title.setObjectName("sectionTitle")
-        new_btn = QPushButton("＋ 新建话题")
-        new_btn.setObjectName("primary")
-        head.addWidget(title)
-        head.addStretch(1)
-        head.addWidget(new_btn)
-        v.addLayout(head)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        v = QVBoxLayout(sidebar)
+        v.setContentsMargins(14, 16, 14, 14)
+        v.setSpacing(8)
 
         self.topic_list = QListWidget()
-        self.topic_list.currentItemChanged.connect(self._on_topic_selected)
-        self.topic_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.topic_list.customContextMenuRequested.connect(self._topic_context_menu)
-        v.addWidget(self.topic_list)
-
-        khead = QHBoxLayout()
-        ktitle = QLabel("知识库")
-        ktitle.setObjectName("sectionTitle")
-        import_btn = QPushButton("导入文档")
-        khead.addWidget(ktitle)
-        khead.addStretch(1)
-        khead.addWidget(import_btn)
-        v.addLayout(khead)
-
         self.doc_list = QListWidget()
-        self.doc_list.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.doc_list.customContextMenuRequested.connect(self._doc_context_menu)
-        v.addWidget(self.doc_list)
+        self.empty_topics = QLabel("暂无话题")
+        self.empty_docs = QLabel("暂无文档")
+        for title, action, icon, slot, items, context, empty, stretch in (
+            ("话题", "新建话题", "plus", lambda: self._new_topic(self._current_project_id),
+             self.topic_list, self._topic_context_menu, self.empty_topics, 3),
+            ("知识库", "导入文档", "import", self._import_doc,
+             self.doc_list, self._doc_context_menu, self.empty_docs, 2),
+        ):
+            head = QHBoxLayout()
+            label = QLabel(title)
+            label.setObjectName("sidebarTitle")
+            button = QPushButton(symbol(icon), action)
+            button.setObjectName("link")
+            button.clicked.connect(slot)
+            head.addWidget(label)
+            head.addStretch(1)
+            head.addWidget(button)
+            v.addLayout(head)
+            items.setAccessibleName(title)
+            empty.setObjectName("hint")
+            empty.setAttribute(Qt.WA_TransparentForMouseEvents)
+            QVBoxLayout(items.viewport()).addWidget(empty, 0, Qt.AlignTop)
+            items.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            items.setContextMenuPolicy(Qt.CustomContextMenu)
+            items.customContextMenuRequested.connect(context)
+            v.addWidget(items, stretch)
+        self.topic_list.currentItemChanged.connect(self._on_topic_selected)
 
-        new_btn.clicked.connect(lambda: self._new_topic(self._current_project_id))
-        import_btn.clicked.connect(self._import_doc)
-        return w
+        connections = QFrame()
+        connections.setObjectName("connections")
+        rows = QVBoxLayout(connections)
+        rows.setContentsMargins(4, 10, 0, 0)
+        rows.setSpacing(4)
+        self.wechat_status_label = QLabel()
+        self.wechat_toggle_btn = QToolButton()
+        self.telegram_status_label = QLabel()
+        self.telegram_toggle_btn = QToolButton()
+        for label, button, slot in (
+            (self.wechat_status_label, self.wechat_toggle_btn, self._toggle_wechat_listening),
+            (self.telegram_status_label, self.telegram_toggle_btn, self._toggle_telegram_listening),
+        ):
+            row = QHBoxLayout()
+            label.setWordWrap(True)
+            label.setObjectName("hint")
+            row.addWidget(label, 1)
+            button.setIcon(symbol("play"))
+            button.clicked.connect(slot)
+            row.addWidget(button)
+            rows.addLayout(row)
+        v.addWidget(connections)
+        return sidebar
 
     # ---------- 内容区 ----------------------------------------------------
     def _build_content(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
-        v.setContentsMargins(12, 12, 12, 12)
-        v.setSpacing(8)
+        v.setContentsMargins(26, 16, 26, 22)
+        v.setSpacing(12)
 
-        self.topic_info_label = QLabel("当前话题：未选择")
-        self.topic_info_label.setObjectName("sectionTitle")
-        v.addWidget(self.topic_info_label)
-
-        controls = QHBoxLayout()
-        self.wechat_status_label = QLabel("微信监听未启动")
-        self.wechat_status_label.setObjectName("sectionTitle")
-        self.wechat_toggle_btn = QPushButton("启动微信监听")
-        self.model_label = QLabel("模型：未配置")
-        self.model_label.setObjectName("sectionTitle")
-        controls.addWidget(self.wechat_status_label)
-        controls.addWidget(self.wechat_toggle_btn)
-        controls.addStretch(1)
-        controls.addWidget(self.model_label)
-        v.addLayout(controls)
-
-        # Telegram 与微信同构：一行状态提示 + 一个开关按钮
-        controls_tg = QHBoxLayout()
-        self.telegram_status_label = QLabel("TG监听未启动")
-        self.telegram_status_label.setObjectName("sectionTitle")
-        self.telegram_toggle_btn = QPushButton("启动 TG 监听")
-        controls_tg.addWidget(self.telegram_status_label)
-        controls_tg.addWidget(self.telegram_toggle_btn)
-        controls_tg.addStretch(1)
-        v.addLayout(controls_tg)
-
-        self.hint_label = QLabel("")
-        self.hint_label.setObjectName("hint")
-        self.hint_label.setWordWrap(True)
-        v.addWidget(self.hint_label)
+        head = QHBoxLayout()
+        self.topic_info_label = QLabel()
+        self.topic_info_label.setObjectName("pageTitle")
+        self.topic_info_label.setTextFormat(Qt.PlainText)
+        self.topic_info_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        head.addWidget(self.topic_info_label, 1)
+        self.model_label = QPushButton()
+        self.model_label.setObjectName("model")
+        self.model_label.clicked.connect(lambda: self.open_settings("models"))
+        head.addWidget(self.model_label)
+        v.addLayout(head)
 
         self.chat_display = QTextEdit()
+        self.chat_display.setObjectName("conversation")
+        self.chat_display.setAccessibleName("对话记录")
         self.chat_display.setReadOnly(True)
-        self.chat_display.setPlaceholderText("Agent 对话区（接入模型后即可对话）")
+        self.chat_display.setTabChangesFocus(True)
         v.addWidget(self.chat_display, 1)
 
-        input_row = QHBoxLayout()
+        self.welcome = QWidget(self.chat_display.viewport())
+        center = QVBoxLayout(self.chat_display.viewport())
+        center.addWidget(self.welcome, 0, Qt.AlignVCenter)
+        welcome = QVBoxLayout(self.welcome)
+        welcome.setSpacing(12)
+        mark = QLabel()
+        mark.setPixmap(symbol("conversation", 68).pixmap(QSize(68, 68), self.devicePixelRatioF()))
+        welcome.addWidget(mark, 0, Qt.AlignHCenter)
+        title = QLabel("开始对话")
+        title.setObjectName("welcomeTitle")
+        welcome.addWidget(title, 0, Qt.AlignHCenter)
+        self.welcome_hint = QLabel()
+        self.welcome_hint.setObjectName("hint")
+        self.welcome_hint.setAlignment(Qt.AlignCenter)
+        self.welcome_hint.setWordWrap(True)
+        welcome.addWidget(self.welcome_hint)
+        self.setup_btn = QPushButton("配置模型")
+        self.setup_btn.setObjectName("primary")
+        self.setup_btn.clicked.connect(lambda: self.open_settings("models"))
+        welcome.addWidget(self.setup_btn, 0, Qt.AlignHCenter)
+        self.chat_display.textChanged.connect(
+            lambda: self.welcome.setVisible(self.chat_display.document().isEmpty())
+        )
+
+        self.hint_label = QLabel()
+        self.hint_label.setTextFormat(Qt.PlainText)
+        self.hint_label.setObjectName("hint")
+        self.hint_label.setWordWrap(True)
+        self.hint_label.hide()
+        v.addWidget(self.hint_label)
+
+        composer = QFrame()
+        composer.setObjectName("composer")
+        input_row = QHBoxLayout(composer)
+        input_row.setContentsMargins(8, 8, 8, 8)
         self.chat_input = QLineEdit()
-        self.chat_input.setPlaceholderText("输入消息，回车发送（自动附带对话历史与知识库上下文）")
-        self.send_btn = QPushButton("发送")
+        self.chat_input.setAccessibleName("消息内容")
+        self.chat_input.setPlaceholderText("输入消息，按回车发送")
+        self.chat_input.setToolTip("会自动附带对话历史与知识库检索结果")
+        self.send_btn = QPushButton(symbol("send"), "发送")
         self.send_btn.setObjectName("primary")
         input_row.addWidget(self.chat_input, 1)
         input_row.addWidget(self.send_btn)
-        v.addLayout(input_row)
-
+        v.addWidget(composer)
         self.send_btn.clicked.connect(self._on_send_clicked)
         self.chat_input.returnPressed.connect(self._send_chat)
-        self.wechat_toggle_btn.clicked.connect(self._toggle_wechat_listening)
-        self.telegram_toggle_btn.clicked.connect(self._toggle_telegram_listening)
+        self.chat_input.setFocus()
         return w
 
     def set_hint(self, text: str) -> None:
         self.hint_label.setText(text or "")
+        self.hint_label.setVisible(bool(text))
 
     # ---------- 项目菜单栏 ------------------------------------------------
     def _refresh_projects(self) -> None:
@@ -319,6 +374,8 @@ class MainWindow(QWidget):
             item = self.project_layout.takeAt(0)
             widget = item.widget()
             if widget:
+                self._group.removeButton(widget)
+                widget.hide()
                 widget.deleteLater()
         self._project_buttons.clear()
 
@@ -326,40 +383,47 @@ class MainWindow(QWidget):
         if not projects:
             self._current_project_id = None
             self._reload_topics()
+            self._reload_docs()
             return
 
         for p in projects:
             pid = p.get("id")
-            btn = QToolButton()
+            btn = QToolButton(self.project_container)
             btn.setObjectName("projectTab")
-            btn.setText(p.get("name", pid))
+            label = btn.fontMetrics().elidedText(p.get("name") or pid, Qt.ElideRight, 180)
+            btn.setText(label.replace("&", "&&"))
             btn.setCheckable(True)
             btn.setPopupMode(QToolButton.MenuButtonPopup)
             btn.setToolTip(f"项目：{p.get('name')}（点击切换，▾ 打开操作）")
             menu = QMenu(btn)
-            menu.addAction("新建话题", lambda pid=pid: self._new_topic(pid))
-            menu.addAction("生成本项目日志", lambda pid=pid: self._gen_project_log(pid))
+            menu.addAction("新建话题", lambda checked=False, pid=pid: self._new_topic(pid))
+            menu.addAction("生成本项目日志", lambda checked=False, pid=pid: self._gen_project_log(pid))
             menu.addSeparator()
-            menu.addAction("设置归类关键词", lambda pid=pid: self._edit_keywords(pid))
-            menu.addAction("重命名", lambda pid=pid: self._rename_project(pid))
-            menu.addAction("删除项目", lambda pid=pid: self._remove_project(pid))
+            menu.addAction("设置归类关键词", lambda checked=False, pid=pid: self._edit_keywords(pid))
+            menu.addAction("重命名", lambda checked=False, pid=pid: self._rename_project(pid))
+            menu.addAction("删除项目", lambda checked=False, pid=pid: self._remove_project(pid))
             btn.setMenu(menu)
             self._group.addButton(btn)
             self._project_buttons[pid] = btn
             self.project_layout.addWidget(btn)
+            btn.show()
             btn.clicked.connect(lambda checked=False, pid=pid: self._switch_project(pid))
 
+        self.project_layout.activate()
+        self.project_container.resize(self.project_container.sizeHint())
+        self.projects_scroll.setMaximumWidth(self.project_container.width())
+        self.projects_scroll.setFixedHeight(self.project_container.height() + 10)
         if self._current_project_id not in self._project_buttons:
-            self._current_project_id = projects[0].get("id")
-            self._switch_project(self._current_project_id)
+            self._switch_project(projects[0].get("id"))
         else:
             # 只是刷新（重命名/改关键词等）：保留当前话题与对话区
             for p, b in self._project_buttons.items():
                 b.setChecked(p == self._current_project_id)
             self._reload_topics()
+        self.projects_scroll.ensureWidgetVisible(self._project_buttons[self._current_project_id])
 
     def _switch_project(self, pid: str | None) -> None:
-        if not pid:
+        if not pid or pid == self._current_project_id:
             return
         self._current_project_id = pid
         self._current_session_id = None
@@ -444,6 +508,7 @@ class MainWindow(QWidget):
         if pid == self._current_project_id:
             self._reload_topics()
             self._select_topic(session.get("id"))
+            self.chat_input.setFocus()
 
     def _reload_topics(self) -> None:
         selected = self._current_session_id
@@ -452,19 +517,20 @@ class MainWindow(QWidget):
         current_item = None
         pid = self._current_project_id
         if pid:
-            project_name = self._project_name(pid)
+            icon = symbol("chat")
             for s in self.config.get_sessions(pid):
                 created = (s.get("created_at") or "")[:16].replace("T", " ")
                 title = s.get("title", "未命名")
                 count = self.messages.count(s.get("id") or "")
-                suffix = f" · {count} 条" if count else ""
-                item = QListWidgetItem(f"{project_name} · {title}{suffix}\n{created}")
+                item = QListWidgetItem(icon, title)
+                item.setToolTip(f"{title}\n{created}  ·  {count} 条消息")
                 item.setData(Qt.UserRole, s.get("id"))
                 self.topic_list.addItem(item)
                 if s.get("id") == selected:
                     current_item = item
         self.topic_list.setCurrentItem(current_item)
         self.topic_list.blockSignals(False)
+        self.empty_topics.setVisible(not self.topic_list.count())
 
         if current_item is not None:
             return
@@ -473,7 +539,8 @@ class MainWindow(QWidget):
             self._current_session_id = None
             self._stream_rendered = False
             self.chat_display.clear()
-        self.topic_info_label.setText("当前话题：未选择")
+        self.topic_info_label.setText("未选择话题" if selected else "新对话")
+        self.topic_info_label.setToolTip("")
 
     def _select_topic(self, session_id: str | None) -> None:
         if not session_id:
@@ -489,8 +556,8 @@ class MainWindow(QWidget):
     def _on_topic_selected(self, current: QListWidgetItem | None, previous) -> None:
         if not current:
             return
-        first_line = current.text().split("\n", 1)[0]
-        self.topic_info_label.setText(f"当前话题：{first_line}")
+        self.topic_info_label.setText(current.text())
+        self.topic_info_label.setToolTip(current.text())
         self._current_session_id = current.data(Qt.UserRole)
         self._render_topic_messages()
 
@@ -637,15 +704,17 @@ class MainWindow(QWidget):
 
     def _reload_docs(self) -> None:
         self.doc_list.clear()
+        icon = symbol("document")
         for d in self.knowledge.list_documents():
             name = d.get("name", "?")
             if not d.get("indexed"):
                 name += "（未索引）"
-            item = QListWidgetItem(name)
+            item = QListWidgetItem(icon, name)
             note = d.get("index_note") or f"{d.get('chars', 0)} 字，可检索正文"
             item.setToolTip(f"{d.get('path', '')}\n{note}")
             item.setData(Qt.UserRole, d.get("id"))
             self.doc_list.addItem(item)
+        self.empty_docs.setVisible(not self.doc_list.count())
 
     def _doc_context_menu(self, pos) -> None:
         item = self.doc_list.itemAt(pos)
@@ -733,14 +802,22 @@ class MainWindow(QWidget):
     # ---------- Agent 对话 -------------------------------------------------
     def _refresh_model_label(self) -> None:
         provider = model_service.active_provider(self.config)
+        self.setup_btn.setVisible(provider is None)
+        self.welcome_hint.setText(
+            "连接本地或云端模型，就可以向助手提问。" if provider is None
+            else "直接提问，或先导入文档，让助手结合资料回答。"
+        )
         if provider is None:
-            self.model_label.setText("模型：未配置")
+            self.model_label.setText("模型未配置")
+            self.model_label.setToolTip("打开模型设置")
             return
         cfg = provider.cfg
         name = cfg.get("name") or cfg.get("model") or "已配置"
         stream = " · 流式" if self.config.chat_stream() else ""
         tools = " · 工具" if self.config.section("tools").get("enabled", True) else ""
-        self.model_label.setText(f"模型：{name}{stream}{tools}")
+        self.model_label.setToolTip(f"{name}{stream}{tools}  ·  打开模型设置")
+        label = self.model_label.fontMetrics().elidedText(name, Qt.ElideMiddle, 180)
+        self.model_label.setText(label.replace("&", "&&"))
 
     def _history_messages(self, session_id: str, drop_last: bool = False) -> list[dict]:
         """把当前话题里与助手的往来整理成多轮对话上下文（带长度上限）。"""
@@ -794,7 +871,7 @@ class MainWindow(QWidget):
         self._chat_token += 1
         token = self._chat_token
         self._set_send_state(busy=True)
-        self.model_label.setText("模型：生成中…")
+        self.model_label.setText("生成中…")
         self.set_hint("")
         try:
             sid = self._ensure_default_topic()
@@ -824,6 +901,7 @@ class MainWindow(QWidget):
     def _set_send_state(self, busy: bool) -> None:
         """生成中按钮变「停止」且始终可点：模型卡住时用户唯一的中断入口。"""
         self.send_btn.setText("停止" if busy else "发送")
+        self.send_btn.setIcon(symbol("stop" if busy else "send"))
         self.send_btn.setEnabled(True)
 
     def _cancel_chat(self) -> None:
@@ -864,7 +942,7 @@ class MainWindow(QWidget):
             self.chat_display.insertPlainText(f"\n{_STOPPED_NOTE}")
             self._scroll_to_end()
         elif sid == self._current_session_id:
-            self._append_message_html(record)
+            self._append_message(record)
             self._scroll_to_end()
         if record.get("_unsaved"):
             self.set_hint(f"消息未能写入磁盘：{self.messages.last_error}")
@@ -1049,8 +1127,7 @@ class MainWindow(QWidget):
             return
         if not self._stream_rendered:
             self._stream_rendered = True
-            self.chat_display.moveCursor(QTextCursor.End)
-            self.chat_display.insertHtml("<p><b>助手</b></p>")
+            self._append_message({"direction": "assistant", "ts": clock.now().isoformat()})
         self.chat_display.moveCursor(QTextCursor.End)
         self.chat_display.insertPlainText(chunk)
         self._scroll_to_end()
@@ -1255,65 +1332,101 @@ class MainWindow(QWidget):
         if render is None:
             render = session_id == self._current_session_id
         if render:
-            self._append_message_html(record)
+            self._append_message(record)
             self._scroll_to_end()
         if record.get("_unsaved"):
             self.set_hint(f"消息未能写入磁盘：{self.messages.last_error}")
         return record
 
     def _render_topic_messages(self) -> None:
-        self.chat_display.clear()
-        self._stream_rendered = False  # 重绘后必须复位，否则回复会因「已渲染」被跳过
+        self._stream_rendered = False
         sid = self._current_session_id or ""
-        for m in self.messages.load(sid):
-            self._append_message_html(m)
-        # 生成中切走再切回：已经流出来但还没落盘的文本必须补渲染，
-        # 否则之后只追加新分片，屏幕上的回复会永久缺开头。
-        # 这里和 `_on_chat_delta` 用同样的写法（不补换行），后续分片才能接着往后写
-        if sid and sid == self._stream_session:
-            streamed = "".join(self._stream_text)
-            if streamed:
-                self.chat_display.moveCursor(QTextCursor.End)
-                self.chat_display.insertHtml("<p><b>助手</b></p>")
-                self.chat_display.insertPlainText(streamed)
+        doc = self.chat_display.document()
+        doc.setLayoutEnabled(False)
+        try:
+            self.chat_display.clear()
+            for m in self.messages.load(sid):
+                self._append_message(m)
+            # 切回生成中的话题时，已显示但还未落盘的前缀也要恢复。
+            if sid and sid == self._stream_session and self._stream_text:
+                self._append_message({"direction": "assistant", "ts": clock.now().isoformat(),
+                                      "content": "".join(self._stream_text)})
                 self._stream_rendered = True
+        finally:
+            doc.setLayoutEnabled(True)
         self._scroll_to_end()
 
-    def _append_message_html(self, m: dict) -> None:
-        from html import escape
-        from pathlib import Path as _Path
+    def _build_message_styles(self) -> dict[str, QTextCharFormat]:
+        palette = get_palette(self.config.get("theme"))
+        sender = QTextCharFormat()
+        sender.setFontWeight(QFont.DemiBold)
+        assistant = QTextCharFormat(sender)
+        assistant.setForeground(QColor(palette.accent))
+        assistant.setProperty(QTextFormat.UserProperty, "assistant")
+        detail = QTextCharFormat()
+        detail.setForeground(QColor(palette.fg_muted))
+        detail.setFontPointSize(int(self.config.get("font_size") or 10))
+        detail.setProperty(QTextFormat.UserProperty, "detail")
+        return {"sender": sender, "assistant": assistant, "detail": detail}
 
+    def _restyle_messages(self) -> None:
+        # 只更新显式样式，重读历史会丢掉未写入磁盘的消息和流式内容。
+        self._message_styles = self._build_message_styles()
+        doc = self.chat_display.document()
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        try:
+            block = doc.begin()
+            while block.isValid():
+                for span in block.textFormats():
+                    role = span.format.property(QTextFormat.UserProperty)
+                    if role in self._message_styles:
+                        start = block.position() + span.start
+                        cursor.setPosition(start)
+                        cursor.setPosition(start + span.length, QTextCursor.KeepAnchor)
+                        cursor.setCharFormat(self._message_styles[role])
+                block = block.next()
+        finally:
+            cursor.endEditBlock()
+
+    def _append_message(self, m: dict) -> None:
         direction = m.get("direction")
         name = m.get("sender") or m.get("name") or ""
-        content = m.get("content") or ""
-        img = m.get("img")
         ts = (m.get("ts") or "")[11:16]
-        prefix = f'<span style="color:#888">{ts}</span> ' if ts else ""
-
+        text = m.get("content") or ""
+        cursor = QTextCursor(self.chat_display.document())
+        cursor.movePosition(QTextCursor.End)
+        block = QTextBlockFormat()
+        if not cursor.atStart():
+            block.setTopMargin(10 if direction == "tool" else 22)
+            cursor.insertBlock(block)
+        header = self._message_styles["sender"]
+        detail = self._message_styles["detail"]
         if direction == "tool":
-            html = f'<p><span style="color:#8A8A8A">{prefix}{escape(content)}</span></p>'
-            self.chat_display.moveCursor(QTextCursor.End)
-            self.chat_display.insertHtml(html)
-            self.chat_display.insertPlainText("\n")
+            cursor.insertText(f"{ts}    {text}" if ts else text, detail)
             return
 
-        if direction == "out":
-            head = f"{prefix}<b>我 → {escape(name)}</b>"
-        elif direction == "me":
-            head = f"{prefix}<b>我</b>"
+        if direction == "me":
+            name = "我"
+        elif direction == "out":
+            name = f"我 → {name}"
         elif direction == "assistant":
-            head = f"{prefix}<b>助手</b>"
-        else:
-            head = f"{prefix}<b>{escape(name)}</b>"
-        html = f"<p>{head}</p>"
-        if img:
-            src = escape(_Path(img).as_posix(), quote=True)
-            html += f'<p><img src="file:///{src}" width="260" /></p>'
-        if content:
-            html += f"<p>{escape(content)}</p>"
-        self.chat_display.moveCursor(QTextCursor.End)
-        self.chat_display.insertHtml(html)
-        self.chat_display.insertPlainText("\n")
+            name = "助手"
+            header = self._message_styles["assistant"]
+        cursor.insertText(name, header)
+        body = QTextCharFormat()
+        if ts:
+            cursor.insertText(f"    {ts}", detail)
+        block.setTopMargin(5)
+        cursor.insertBlock(block, body)
+        if m.get("img"):
+            image = QTextImageFormat()
+            image.setName(QUrl.fromLocalFile(m["img"]).toString())
+            image.setWidth(260)
+            cursor.insertImage(image)
+            if text:
+                cursor.insertBlock(block, body)
+        cursor.insertText(text, body)
 
     def _scroll_to_end(self) -> None:
         self.chat_display.moveCursor(QTextCursor.End)
@@ -1634,19 +1747,20 @@ class MainWindow(QWidget):
 
     def _update_wechat_status(self) -> None:
         self._check_clock_status()
+        btn = self.wechat_toggle_btn
         if self._wechat_detecting:
             self.wechat_status_label.setText("微信监听检测中…")
-            self.wechat_toggle_btn.setEnabled(False)
-            self.wechat_toggle_btn.setText("启动微信监听")
+            btn.setEnabled(False)
+            btn.setText("启动微信监听")
+            btn.setToolTip("正在检测 wxauto")
             return
         st = self.wechat.status()
+        btn.setEnabled(True)
         if not st.get("installed"):
             self.wechat_status_label.setText("微信监听未安装 wxauto")
-            self.wechat_toggle_btn.setEnabled(True)
-            self.wechat_toggle_btn.setText("重新检测 wxauto")
-            return
-        self.wechat_toggle_btn.setEnabled(True)
-        if self.wechat.listening:
+            btn.setText("重新检测 wxauto")
+            btn.setIcon(symbol("reset"))
+        elif self.wechat.listening:
             if st.get("last_error"):
                 self.wechat_status_label.setText("微信监听异常")
                 if st["last_error"] != self._last_wechat_error:
@@ -1658,10 +1772,13 @@ class MainWindow(QWidget):
                 last = (st.get("last_message_at") or "")[11:19]
                 extra = f"（最近消息 {last}）" if last else ""
                 self.wechat_status_label.setText(f"微信监听运行中{extra}")
-            self.wechat_toggle_btn.setText("停止微信监听")
+            btn.setText("停止微信监听")
+            btn.setIcon(symbol("halt"))
         else:
             self.wechat_status_label.setText("微信监听未启动")
-            self.wechat_toggle_btn.setText("启动微信监听")
+            btn.setText("启动微信监听")
+            btn.setIcon(symbol("play"))
+        btn.setToolTip(btn.text())
 
     def _update_telegram_status(self) -> None:
         """Telegram 那一行的状态提示：随监听状态动态变化。"""
@@ -1670,10 +1787,7 @@ class MainWindow(QWidget):
         btn = self.telegram_toggle_btn
         if not status["installed"]:
             label.setText("TG监听未安装 telethon")
-            btn.setText("启动 TG 监听")
-            btn.setEnabled(True)
-            return
-        if status.get("last_error"):
+        elif status.get("last_error"):
             label.setText("TG监听异常")
         elif self.telegram.listening():
             last = (status.get("last_message_at") or "")[11:19]
@@ -1682,7 +1796,10 @@ class MainWindow(QWidget):
             label.setText("TG监听未登录")
         else:
             label.setText("TG监听未启动")
-        btn.setText("停止 TG 监听" if self.telegram.listening() else "启动 TG 监听")
+        running = self.telegram.listening()
+        btn.setText("停止 TG 监听" if running else "启动 TG 监听")
+        btn.setIcon(symbol("halt" if running else "play"))
+        btn.setToolTip(btn.text())
         btn.setEnabled(True)
 
     def _toggle_telegram_listening(self) -> None:
@@ -1774,6 +1891,7 @@ class MainWindow(QWidget):
 
     # ---------- 设置 ------------------------------------------------------
     def open_settings(self, page: str = "display") -> None:
+        appearance = self.config.get("theme"), self.config.get("font_size")
         dlg = SettingsDialog(
             self.config, self.backup, QApplication.instance(), self, page=page,
             wechat=self.wechat, knowledge=self.knowledge,
@@ -1791,12 +1909,12 @@ class MainWindow(QWidget):
             self.chat_display.clear()
             self.set_hint("已从备份恢复数据，界面已刷新。")
         self._refresh_projects()
-        self._reload_topics()
         self._reload_docs()
         self._refresh_model_label()
         self._update_wechat_status()
-        if dlg.data_changed:
-            self._render_topic_messages()
+        self._update_telegram_status()
+        if appearance != (self.config.get("theme"), self.config.get("font_size")):
+            self._restyle_messages()
 
     # ---------- 窗口 / 托盘 -----------------------------------------------
     def closeEvent(self, event) -> None:

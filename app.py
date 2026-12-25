@@ -5,9 +5,9 @@ import logging
 import sys
 import threading
 import time
+from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from yeccsh import __version__, paths
@@ -25,21 +25,6 @@ from yeccsh.ui.main_window import MainWindow
 from yeccsh.ui.theme import apply_theme
 
 log = get_logger(__name__)
-
-
-def _make_icon() -> QIcon:
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setBrush(QColor("#4E9CFF"))
-    painter.setPen(Qt.NoPen)
-    painter.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    painter.setPen(QColor("#ffffff"))
-    painter.setFont(QFont("Segoe UI", 26, QFont.Bold))
-    painter.drawText(pm.rect(), Qt.AlignCenter, "Y")
-    painter.end()
-    return QIcon(pm)
 
 
 def _install_excepthook() -> None:
@@ -125,6 +110,7 @@ def main() -> int:
     QApplication.setOrganizationName("yeccsh")
     QApplication.setApplicationName("yeccsh")
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "assets" / "yeccsh.ico")))
     app.setQuitOnLastWindowClosed(False)
 
     # 单实例：已有实例在跑就请它把窗口显示出来，然后本次退出
@@ -184,12 +170,11 @@ def main() -> int:
     scheduler.start()
 
     win = MainWindow(config, services, scheduler)
-    win.setWindowIcon(_make_icon())
     # 第二次双击启动时，由已有实例收到通知并把窗口显示出来
     if instance_server is not None:
         instance_server.activated.connect(win.show_and_raise)
 
-    tray = QSystemTrayIcon(_make_icon())
+    tray = QSystemTrayIcon(app.windowIcon())
     tray.setToolTip(f"yeccsh {__version__}")
     tray_menu = QMenu()
     show_action = tray_menu.addAction("显示主窗口")

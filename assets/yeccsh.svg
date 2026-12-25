@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024">
+  <title>yeccsh</title>
+  <defs>
+    <linearGradient id="tile" x1=".3" y1="0" x2=".68" y2="1">
+      <stop stop-color="#51CFFF"/>
+      <stop offset=".46" stop-color="#1281FC"/>
+      <stop offset="1" stop-color="#2041C6"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2=".25" y2="1">
+      <stop stop-color="#C2F3FF"/>
+      <stop offset=".4" stop-color="#6AD6FF" stop-opacity=".2"/>
+      <stop offset="1" stop-color="#0D329F"/>
+    </linearGradient>
+    <linearGradient id="echo" x1="0" y1="0" x2=".5" y2="1">
+      <stop stop-color="#0DC9FF"/>
+      <stop offset="1" stop-color="#77EAFE"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".24" y1=".2" x2=".72" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#DAF0FF"/>
+    </linearGradient>
+    <linearGradient id="ink" x1=".2" y1=".12" x2=".7" y2="1">
+      <stop stop-color="#18A1FF"/>
+      <stop offset="1" stop-color="#2345CC"/>
+    </linearGradient>
+    <path id="square" d="M128 6C179 6 205 6 224 24C249 44 250 70 250 128S249 212 224 232C205 250 179 250 128 250S51 250 32 232C7 212 6 186 6 128S7 44 32 24C51 6 77 6 128 6Z"/>
+    <path id="bubble" d="M119 45C70 45 36 70 36 112C36 137 47 156 68 168L60 197Q58 207 68 203L111 180H119C170 180 201 154 201 112S169 45 119 45Z"/>
+  </defs>
+  <use href="#square" fill="url(#tile)" stroke="url(#edge)" stroke-width="3"/>
+  <path fill="url(#echo)" d="M140 78C190 78 222 102 222 139C222 163 211 181 191 194L198 215Q201 224 191 221L154 203H140C94 203 62 177 62 140S93 78 140 78Z"/>
+  <use href="#bubble" fill="#003395" opacity=".22" transform="translate(1 6)"/>
+  <use href="#bubble" fill="url(#paper)"/>
+  <path fill="none" stroke="url(#ink)" stroke-linecap="round" stroke-width="21" d="M85 86L109 111Q119 121 119 132V151M119 132Q119 121 129 111L155 84"/>
+</svg>

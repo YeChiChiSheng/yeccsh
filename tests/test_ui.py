@@ -57,6 +57,67 @@ def test_window_builds(window):
     assert "微信监听" in window.wechat_status_label.text()
 
 
+def test_project_bar_survives_refresh_and_overflow(window, config, qapp):
+    window._new_topic(None)
+    sid = window._current_session_id
+    for i in range(12):
+        config.add_project(f"项目名称很长的工作区 {i}")
+    window._refresh_projects()
+    qapp.processEvents()
+    assert window.projects_scroll.width() > 0
+    assert window.projects_scroll.horizontalScrollBar().maximum() > 0
+    window._project_buttons["default"].click()
+    assert window._current_session_id == sid
+    window._project_buttons["work"].click()
+    assert window._current_project_id == "work"
+    assert window._current_session_id is None
+
+
+def test_chat_preserves_plain_text_and_empty_state(window):
+    assert window.welcome.isVisible() and window.empty_topics.isVisible()
+    window._new_topic(None)
+    assert window.empty_topics.isHidden()
+    text = "第一行\n\n    <b>保留缩进</b> & 符号"
+    window._store_and_show(window._current_session_id, {"direction": "me", "content": text})
+    assert window.welcome.isHidden()
+    window._render_topic_messages()
+    assert text in window.chat_display.toPlainText()
+    window._switch_project("work")
+    assert window.welcome.isVisible() and window.empty_topics.isVisible()
+
+
+def test_history_layout_restored_on_error(window, monkeypatch):
+    def fail(_):
+        raise ValueError("bad record")
+
+    monkeypatch.setattr(window.messages, "load", lambda _: [{}])
+    monkeypatch.setattr(window, "_append_message", fail)
+    with pytest.raises(ValueError):
+        window._render_topic_messages()
+    assert window.chat_display.document().isLayoutEnabled()
+
+
+def test_opening_settings_does_not_save(window, config, services, scheduler, qapp, monkeypatch):
+    from yeccsh.ui.settings_dialog import SettingsDialog
+
+    saves = []
+    monkeypatch.setattr(config, "save", lambda: saves.append(True))
+    dlg = SettingsDialog(config, services["backup"], qapp, window, scheduler=scheduler,
+                         wechat=services["wechat"], telegram=services["telegram"],
+                         knowledge=services["knowledge"], messages=services["messages"])
+    assert not saves
+    dlg.stack.widget(0).check_on_start.toggle()
+    assert len(saves) == 1
+
+
+def test_icon_has_tray_and_desktop_sizes(qapp):
+    from pathlib import Path
+    from PySide6.QtGui import QIcon
+
+    icon = QIcon(str(Path(__file__).resolve().parents[1] / "assets" / "yeccsh.ico"))
+    assert {16, 24, 32, 48, 256} <= {size.width() for size in icon.availableSizes()}
+
+
 def test_new_topic_is_selected(window):
     window._new_topic(None)
     assert window._current_session_id
@@ -296,6 +357,32 @@ def test_unsaved_message_hint(window, monkeypatch):
                                            "_unsaved": True})
     window._store_and_show(sid, {"direction": "me", "content": "写不进去"})
     assert "未能写入磁盘" in window.hint_label.text()
+
+
+def test_appearance_change_preserves_unsaved_and_streaming_messages(window, config, monkeypatch):
+    from yeccsh.ui.settings_dialog import SettingsDialog
+    from yeccsh.ui.theme import LIGHT
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    monkeypatch.setattr(window.messages, "append", lambda _, msg: {**msg, "_unsaved": True})
+    window._store_and_show(sid, {"direction": "me", "content": "保留这条消息"})
+    window._stream_session = sid
+    window._on_tool_event({"phase": "done", "name": "查询", "ok": True, "output": "完成"})
+    window._on_chat_delta("流式")
+    before = window.chat_display.toPlainText()
+
+    def change_appearance(dlg):
+        config.set("theme", "light")
+        config.set("font_size", 14)
+
+    monkeypatch.setattr(SettingsDialog, "exec", change_appearance)
+    window.open_settings()
+    window._on_chat_delta("回复")
+    assert window.chat_display.toPlainText() == before + "回复"
+    doc = window.chat_display.document()
+    assert doc.find("助手").charFormat().foreground().color().name() == LIGHT.accent
+    assert doc.find("查询").charFormat().fontPointSize() == 14
 
 
 def test_image_message_uses_preloaded_path(window, config, services, tmp_path):

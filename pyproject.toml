@@ -53,7 +53,10 @@ yeccsh = "app:main"
 py-modules = ["app"]
 
 [tool.setuptools.packages.find]
-include = ["yeccsh*"]
+include = ["yeccsh*", "assets"]
+
+[tool.setuptools.package-data]
+assets = ["yeccsh.ico", "wxauto_main_web.webp"]
 
 [tool.setuptools.dynamic]
 version = { attr = "yeccsh.__version__" }

@@ -52,8 +52,7 @@ class TelegramPage(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
 
         intro = QLabel(
-            "走 Telegram 官方协议（MTProto）：不依赖客户端窗口，客户端升级也不会失效。"
-            "代价是首次要用 api_id/api_hash 登录一次（需要手机号收验证码）。"
+            "使用 Telegram 官方协议同步消息，无需打开客户端。首次登录需要应用凭据和手机验证码。"
         )
         intro.setWordWrap(True)
         intro.setObjectName("sectionTitle")
@@ -69,6 +68,7 @@ class TelegramPage(QWidget):
         self.api_id_edit = QLineEdit()
         self.api_id_edit.setPlaceholderText("在 my.telegram.org → API development tools 申请")
         self.api_hash_edit = QLineEdit()
+        self.api_hash_edit.setEchoMode(QLineEdit.Password)
         self.api_hash_edit.setPlaceholderText("与 api_id 一起给出的那串 hash")
         self.phone_edit = QLineEdit()
         self.phone_edit.setPlaceholderText("+8613800000000（首次登录用）")
@@ -114,6 +114,7 @@ class TelegramPage(QWidget):
         listen_layout.addWidget(self.dialog_list, 1)
         layout.addWidget(listen_group, 1)
 
+        self.load()
         self.save_btn.clicked.connect(self._save_credentials)
         self.login_btn.clicked.connect(self._do_login)
         self.logout_btn.clicked.connect(self._do_logout)
@@ -126,8 +127,6 @@ class TelegramPage(QWidget):
         self._dialogs_done.connect(self._on_dialogs_done)
         self._logout_done.connect(self._on_logout_done)
         self._stop_done.connect(self._on_stop_done)
-
-        self.load()
 
     # ---- 载入 / 保存 ----------------------------------------------------
     def load(self) -> None:
@@ -146,8 +145,7 @@ class TelegramPage(QWidget):
 
     def _refresh_status(self) -> None:
         status = self.service.status()
-        icon = "✅" if status["authorized"] else "⚠️"
-        text = f"{icon} {status['note']}"
+        text = status["note"]
         if status.get("last_message_at"):
             text += f"　·　最近消息 {status['last_message_at'].replace('T', ' ')}"
         if not status["installed"]:

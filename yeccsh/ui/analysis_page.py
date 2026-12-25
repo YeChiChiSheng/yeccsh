@@ -1,4 +1,4 @@
-"""本地消息分析设置页：用本机/局域网的模型总结消息，内容不出本机。"""
+"""本地消息分析设置页：仅使用本机或局域网模型总结消息。"""
 from __future__ import annotations
 
 import logging
@@ -44,8 +44,7 @@ class LocalAnalysisPage(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
 
         intro = QLabel(
-            "用**本机或局域网**里运行的模型总结消息内容。这是硬性限制："
-            "云端接口（例如 DeepSeek）不会被用于分析，聊天内容不会离开你的电脑。"
+            "仅使用本机或局域网中的模型。选择局域网模型时，消息会发送到该设备。"
         )
         intro.setWordWrap(True)
         intro.setObjectName("sectionTitle")
@@ -80,6 +79,7 @@ class LocalAnalysisPage(QWidget):
         run_layout = QVBoxLayout(run_group)
         row = QHBoxLayout()
         self.run_btn = QPushButton("分析今天的消息")
+        self.run_btn.setObjectName("primary")
         self.run_all_btn = QPushButton("分析全部历史消息")
         self.run_all_btn.setToolTip("消息很多时会比较慢，且受「单次分析条数」限制")
         row.addWidget(self.run_btn)
@@ -92,6 +92,7 @@ class LocalAnalysisPage(QWidget):
         run_layout.addWidget(self.result_view, 1)
         layout.addWidget(run_group, 1)
 
+        self.load()
         self.enabled_cb.toggled.connect(self._on_enabled)
         self.provider_combo.currentIndexChanged.connect(self._on_provider)
         self.daily_cb.toggled.connect(self._on_daily)
@@ -99,8 +100,6 @@ class LocalAnalysisPage(QWidget):
         self.run_btn.clicked.connect(lambda: self._run(today_only=True))
         self.run_all_btn.clicked.connect(lambda: self._run(today_only=False))
         self._done.connect(self._on_done)
-
-        self.load()
 
     # ---- 载入 / 保存 ----------------------------------------------------
     def load(self) -> None:
@@ -137,7 +136,7 @@ class LocalAnalysisPage(QWidget):
         extra = ""
         if not ok and cloud_count:
             extra = f"（已配置的 {cloud_count} 个云端模型不会被用于分析）"
-        self.status_label.setText(("✅ " if ok else "⚠️ ") + note + extra)
+        self.status_label.setText(note + extra)
         self._sync_enabled_state()
 
     def _sync_enabled_state(self) -> None:

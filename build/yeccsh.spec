@@ -53,6 +53,7 @@ a = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=[
+        (os.path.join(ROOT, "assets", "yeccsh.ico"), "assets"),
         # 首次运行提醒窗口里的 wxauto 授权说明图（原尺寸显示，不缩放）
         (os.path.join(ROOT, "assets", "wxauto_main_web.webp"), "assets"),
     ],

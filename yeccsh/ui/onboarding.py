@@ -34,17 +34,25 @@ class FirstRunDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.setWindowTitle("欢迎使用 yeccsh")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(max(560, self.fontMetrics().height() * 20))
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(12)
+        title = QLabel("连接你的第一个模型")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
         intro = QLabel(
-            "先接一个模型就能开始聊天。只装了 Ollama 的话地址不用改；"
-            "云端模型要填 API Key，它只会保存在本机（DPAPI 加密）。"
+            "使用本地 Ollama 时，保留接口地址，填入已安装的模型名。"
+            "云端模型的 API Key 会加密保存在本机。"
         )
+        intro.setObjectName("hint")
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
         form = QFormLayout()
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(10)
         self.name_edit = QLineEdit("本地 Ollama")
         self.base_url_edit = QLineEdit(_LOCAL_HINT)
         self.model_edit = QLineEdit("qwen2.5:7b")
@@ -57,12 +65,13 @@ class FirstRunDialog(QDialog):
         form.addRow("API Key", self.api_key_edit)
         layout.addLayout(form)
 
-        self.readonly_tools = QCheckBox("允许模型查看本地文件与知识库（只读，可随时关闭）")
+        self.readonly_tools = QCheckBox("允许模型使用只读工具")
         self.readonly_tools.setChecked(True)
         layout.addWidget(self.readonly_tools)
 
         note = QLabel(
-            "写文件、执行命令、发微信这类有副作用的工具默认关闭；开启后每次执行都会弹确认。"
+            "模型可查看工作目录、知识库、项目和活动记录，可随时在「Agent 工具」中关闭。"
+            "写文件、执行命令和发微信默认关闭，开启后每次都需确认。"
         )
         note.setWordWrap(True)
         note.setObjectName("hint")
@@ -71,10 +80,12 @@ class FirstRunDialog(QDialog):
         self.buttons = QDialogButtonBox()
         self.skip_btn = self.buttons.addButton("稍后配置", QDialogButtonBox.RejectRole)
         self.save_btn = self.buttons.addButton("保存并开始", QDialogButtonBox.AcceptRole)
+        self.save_btn.setObjectName("primary")
         self.save_btn.setDefault(True)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
+        self.resize(self.minimumWidth(), self.heightForWidth(self.minimumWidth()))
 
     # ---- 写配置 ---------------------------------------------------------
     def apply_to_config(self) -> dict | None:
