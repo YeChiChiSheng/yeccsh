@@ -42,7 +42,7 @@ def _install_excepthook() -> None:
 
 # 退出时要等一等的工作线程名字（微信轮询、Telegram 循环、模型调用等）。
 # 它们都是 daemon，等不到也不会挡住进程退出，所以这里只做有上界的等待。
-_WORKER_THREADS = ("chat", "reindex", "wx-poll", "wx-poll-fallback",
+_WORKER_THREADS = ("chat", "mcp-test", "reindex", "wx-poll", "wx-poll-fallback",
                    "wx-init", "tg-init", "tg-login", "tg-dialogs", "tg-loop")
 
 

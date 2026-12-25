@@ -191,20 +191,11 @@ class WeChatService:
         return ""
 
     def project_for_contact(self, contact: str) -> str:
-        """按项目关键词把联系人归类到项目；无法匹配时归入 default。"""
-        if not contact:
-            return "default"
-        projects = self.config.get_projects() or []
-        for p in projects:
-            keywords = p.get("keywords") or [p.get("name", "")]
-            if any(k and k in contact for k in keywords):
-                return p.get("id") or "default"
-        return "default"
+        return self.config.project_for_contact(contact)
 
     def categorize_contacts(self) -> dict[str, list[str]]:
         projects = self.config.get_projects() or []
         result: dict[str, list[str]] = {p.get("id"): [] for p in projects}
-        result.setdefault("default", [])
         for name in self.get_contacts():
             result.setdefault(self.project_for_contact(name), []).append(name)
         return result
@@ -262,6 +253,7 @@ class WeChatService:
         direction = "out" if "Self" in cls_name else "in"
         return {
             "sender": sender,
+            "chat_id": str(getattr(raw, "chat_id", "") or ""),
             "content": content,
             "type": self._content_kind(raw, raw_type),
             "sender_type": raw_type,
@@ -395,6 +387,8 @@ class WeChatService:
     def _listen_callback(self, message, chat=None) -> None:
         msg = self._normalize_message(message)
         if chat is not None:
+            if not msg.get("chat_id"):
+                msg["chat_id"] = str(getattr(chat, "chat_id", "") or "")
             who = getattr(chat, "who", "") or ""
             if who:
                 msg["chat"] = who
@@ -443,6 +437,8 @@ class WeChatService:
                     chat, msgs = self._unpack_new_messages(result)
                     for raw in msgs:
                         msg = self._normalize_message(raw)
+                        if isinstance(result, dict) and result.get("chat_id"):
+                            msg["chat_id"] = str(result["chat_id"])
                         if chat:
                             msg["chat"] = chat
                             if not msg.get("sender"):
@@ -522,7 +518,8 @@ class WeChatService:
                 if self._wx is None:
                     raise RuntimeError("微信客户端未连接")
                 for msg in self.get_new_messages(limit=20):
-                    key = repr((msg.get("sender"), msg.get("content"), msg.get("type")))
+                    key = repr((msg.get("chat_id") or msg.get("chat"), msg.get("sender"),
+                                msg.get("content"), msg.get("type")))
                     if key in seen_set:
                         continue
                     if len(seen) == seen.maxlen:
@@ -645,7 +642,7 @@ class WeChatService:
         except OSError:
             pass
         try:
-            project_id = self.project_for_contact(msg.get("sender") or msg.get("chat") or "")
+            project_id = self.project_for_contact(msg.get("chat") or msg.get("sender") or "")
             entry = self._knowledge.add_document(p, project_id)
             who = "收到" if incoming else "发出"
             activity.log_activity(project_id, "wechat", f"微信{who}文件自动入库：{p.name}")

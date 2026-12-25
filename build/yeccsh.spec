@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包脚本：onedir 绿色版，产出 dist/yeccsh/yeccsh.exe。
+"""PyInstaller 打包脚本：桌面端与本机 stdio 服务共用 onedir 的 _internal 目录。
 
 在仓库根目录执行：
     pyinstaller build/yeccsh.spec --noconfirm --clean
@@ -9,6 +9,9 @@ SPECPATH 是 PyInstaller 注入的变量（spec 文件所在目录），因此�
 """
 import importlib.util
 import os
+
+from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.win32.versioninfo import load_version_info_from_text_file
 
 SPEC_DIR = SPECPATH  # noqa: F821  (PyInstaller 注入)
 ROOT = os.path.dirname(SPEC_DIR)
@@ -43,6 +46,7 @@ hiddenimports = [
     name for name in _OPTIONAL_HIDDEN_IMPORTS
     if importlib.util.find_spec(name) is not None
 ]
+hiddenimports += ["yeccsh.services.mcp_client", "mcp.client.streamable_http", "pyzipper"]
 
 # 测试代码不进发行版；wxauto/wxautox4 是可选组件（Plus 版商业授权，不能随包分发）
 excludes = ["tests", "pytest", "pytest_qt", "_pytest",
@@ -56,6 +60,8 @@ a = Analysis(
         (os.path.join(ROOT, "assets", "yeccsh.ico"), "assets"),
         # 首次运行提醒窗口里的 wxauto 授权说明图（原尺寸显示，不缩放）
         (os.path.join(ROOT, "assets", "wxauto_main_web.webp"), "assets"),
+        *copy_metadata("mcp"),
+        *copy_metadata("pyzipper"),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -88,10 +94,39 @@ exe = EXE(
     version=os.path.join(SPEC_DIR, "version_info.txt"),
 )
 
+# 独立分析服务端入口，避免加载 Qt 运行时钩子。COLLECT 合并相同的 DLL 和数据文件。
+server = Analysis(
+    [os.path.join(ROOT, "yeccsh", "mcp_server.py")],
+    pathex=[ROOT],
+    datas=copy_metadata("mcp"),
+    excludes=excludes + ["PySide6", "shiboken6"],
+)
+server_version = load_version_info_from_text_file(os.path.join(SPEC_DIR, "version_info.txt"))
+for field in server_version.kids[0].kids[0].kids:
+    if field.name in ("FileDescription", "InternalName"):
+        field.val = "yeccsh-mcp"
+    elif field.name == "OriginalFilename":
+        field.val = "yeccsh-mcp.exe"
+
+server_exe = EXE(
+    PYZ(server.pure),
+    server.scripts,
+    [],
+    exclude_binaries=True,
+    name="yeccsh-mcp",
+    console=True,
+    upx=False,
+    icon=os.path.join(ROOT, "assets", "yeccsh.ico"),
+    version=server_version,
+)
+
 coll = COLLECT(
     exe,
+    server_exe,
     a.binaries,
     a.datas,
+    server.binaries,
+    server.datas,
     strip=False,
     upx=False,
     upx_exclude=[],

@@ -70,7 +70,7 @@ class FirstRunDialog(QDialog):
         layout.addWidget(self.readonly_tools)
 
         note = QLabel(
-            "模型可查看工作目录、知识库、项目和活动记录，可随时在「Agent 工具」中关闭。"
+            "模型可查看工作目录、项目、知识库及可能含消息正文的活动记录。使用云端模型时，相关内容会发送到云端。"
             "写文件、执行命令和发微信默认关闭，开启后每次都需确认。"
         )
         note.setWordWrap(True)

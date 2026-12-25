@@ -38,6 +38,16 @@ class SecretError(Exception):
     """密文无法解开：格式损坏、DPAPI 不可用，或密文来自其它 Windows 用户/机器。"""
 
 
+def require_protected(value: str | bytes) -> None:
+    if (isinstance(value, bytes) and value.startswith(_LEGACY_PLAIN_BYTES)
+            or isinstance(value, str) and value.startswith(PLAIN_PREFIX)):
+        raise SecretError("Windows DPAPI 加密不可用，已阻止将凭据保存为明文。")
+
+
+def protection_available() -> bool:
+    return seal("yeccsh").startswith(DPAPI_PREFIX)
+
+
 def _load_win32crypt():
     """返回 win32crypt 模块；不可用时返回 None（不在这里告警，便于统一只告警一次）。"""
     try:

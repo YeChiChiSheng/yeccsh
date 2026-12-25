@@ -2,14 +2,14 @@
 ;
 ; 构建前先跑 build\build.ps1 或 pyinstaller build\yeccsh.spec，确保 ..\dist\yeccsh\ 存在。
 ;   iscc installer\yeccsh.iss
-;   iscc /DAppVersion=0.1.1 installer\yeccsh.iss   ; 覆盖版本号（CI 用 tag 覆盖）
+;   iscc /DAppVersion=0.2.1 installer\yeccsh.iss   ; 覆盖版本号（CI 用 tag 覆盖）
 ;
 ; 设计要点：
 ;   - 按用户安装（PrivilegesRequired=lowest），装到 %LOCALAPPDATA%\Programs\yeccsh，不需要管理员权限
 ;   - 卸载只删除安装目录与快捷方式；用户数据（%APPDATA%\yeccsh 及自定义存储目录）一律保留
 
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.2.1"
 #endif
 
 #define AppName "yeccsh"

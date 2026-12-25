@@ -20,3 +20,8 @@ python-socks==3.1.1
 PySocks==1.7.1
 # Windows DPAPI：加密 Telegram 登录凭据（缺失时会退回明文存储并告警）
 pywin32==312
+
+# MCP 与可选的 AES-256 ZIP 备份
+mcp==1.30.0
+httpx==0.28.1
+pyzipper==0.4.0

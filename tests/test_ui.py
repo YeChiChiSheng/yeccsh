@@ -261,6 +261,49 @@ def test_wechat_first_message_selects_topic_when_nothing_selected(window):
     assert window._current_session_id, "当前没有选中话题时应自动选中新消息话题"
 
 
+def test_contact_topics_use_source_and_chat_id(window, config):
+    legacy = config.add_session("default", "Alex", contact="Alex")
+    window.messages.append(legacy["id"], {"content": "旧版消息"})
+    window._on_wechat_event({"sender": "Alex", "content": "微信"})
+    window._on_telegram_event({"chat": "Alex", "content": "TG"})
+    window._on_telegram_event({"chat": "Alex", "chat_id": 41, "content": "TG41"})
+    window._on_telegram_event({"chat": "Alex", "chat_id": 42, "content": "TG42"})
+    window._on_telegram_event({"chat": "客户甲", "chat_id": 42, "content": "改名"})
+    window._on_wechat_event({"sender": "Alex", "content": "微信2"})
+
+    assert len(config.get_sessions()) == 5
+    assert window.messages.count(legacy["id"]) == 1
+    window.messages.reload()
+    records = {(s.get("source"), s.get("chat_id")): window.messages.load(s["id"])
+               for s in config.get_sessions()}
+    assert [r["content"] for r in records["wechat", None]] == ["微信", "微信2"]
+    assert records["telegram", None][0]["content"] == "TG"
+    assert records["telegram", "41"][0]["content"] == "TG41"
+    assert [r["content"] for r in records["telegram", "42"]] == ["TG42", "改名"]
+    assert records["telegram", "42"][0]["source"] == "telegram"
+    assert records["telegram", "42"][0]["chat_id"] == "42"
+    assert config.get_sessions("work")[0]["contact"] == "客户甲"
+
+
+def test_wechat_group_separates_contacts_from_sender(window, config):
+    window._on_wechat_event({"sender": "Alex", "chat": "客户群", "content": "一"})
+    window._on_wechat_event({"sender": "Bob", "chat": "客户群", "content": "二"})
+    window._on_wechat_event({"sender": "Alex", "chat": "家人群", "content": "三"})
+    assert len(config.get_sessions()) == 2
+    group = config.get_sessions("work")[0]
+    assert group["contact"] == "客户群"
+    assert [m["sender"] for m in window.messages.load(group["id"])] == ["Alex", "Bob"]
+
+
+def test_message_after_removing_default_goes_to_visible_project(window, config):
+    config.remove_project("default")
+    window._refresh_projects()
+    window._on_telegram_event({"chat": "闲聊", "content": "新消息"})
+    window._on_wechat_event({"sender": "Alex", "content": "你好"})
+    assert config.get_sessions("default") == []
+    assert len(config.get_sessions("work")) == window.topic_list.count() == 2
+
+
 def test_privacy_switch_omits_content(window, config):
     from yeccsh.services import activity
 
@@ -357,6 +400,32 @@ def test_unsaved_message_hint(window, monkeypatch):
                                            "_unsaved": True})
     window._store_and_show(sid, {"direction": "me", "content": "写不进去"})
     assert "未能写入磁盘" in window.hint_label.text()
+
+
+def test_failed_question_stays_in_composer_and_retries_once(window, monkeypatch, qtbot):
+    from yeccsh.ui.main_window import model_service
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    window.messages.append(sid, {"direction": "me", "content": "旧问题"})
+    window.messages.append(sid, {"direction": "assistant", "content": "上次回答"})
+    calls = []
+    monkeypatch.setattr(model_service, "active_provider", lambda _: FakeProvider())
+    monkeypatch.setattr(window, "_run_chat", lambda *args: calls.append(args[1]))
+    window.chat_input.setText("这次问题")
+    with monkeypatch.context() as m:
+        m.setattr(window.messages, "append", lambda *args: {"_unsaved": True})
+        window._send_chat()
+    assert not calls and not window._chat_busy
+    assert window.chat_input.text() == "这次问题"
+    assert "这次问题" not in window.chat_display.toPlainText()
+    assert window._history_messages(sid, drop_last=True)[-1]["content"] == "上次回答"
+    window._send_chat()
+    qtbot.waitUntil(lambda: bool(calls))
+    assert calls == ["这次问题"]
+    assert window.chat_input.text() == ""
+    assert window.chat_display.toPlainText().count("这次问题") == 1
+    assert window._history_messages(sid, drop_last=True)[-1]["content"] == "上次回答"
 
 
 def test_appearance_change_preserves_unsaved_and_streaming_messages(window, config, monkeypatch):
@@ -1250,6 +1319,59 @@ def test_stream_prefix_restored_after_topic_switch(window):
     assert "已经流出的" in window.chat_display.toPlainText(), "切回来必须能看到已流出的前缀"
     window._on_chat_delta("后半段")
     assert "已经流出的后半段" in window.chat_display.toPlainText()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_wechat_message_during_stream_keeps_assistant_text_together(window, stop):
+    window._on_wechat_event({"sender": "Alex", "content": "你好"})
+    sid = window._current_session_id
+    window._stream_session = sid
+    window._chat_busy = True
+    window._on_chat_delta("先说🍎")
+    window._on_wechat_event({"sender": "Alex", "content": "插入的消息"})
+    window._on_chat_delta("再说🍊")
+    if stop:
+        window._cancel_chat()
+        expected = "先说🍎再说🍊\n[已停止生成]"
+    else:
+        expected = "先说🍎再说🍊\n结束"
+        window._append_reply(expected)
+    assert expected in window.chat_display.toPlainText()
+    assert window.chat_display.toPlainText().endswith("插入的消息")
+    assert window.messages.load(sid)[-1]["content"] == expected
+
+
+@pytest.mark.parametrize("action", ["_clear_topic_messages", "_delete_topic"])
+def test_removing_stream_contents_cancels_pending_tools(window, monkeypatch, action):
+    from unittest.mock import Mock
+    from yeccsh.services.models import ChatResult, ToolCall
+    from yeccsh.ui.main_window import _CANCELLED
+
+    window._new_topic(None)
+    sid = window._current_session_id
+    window._stream_session = sid
+    window._chat_busy = True
+    token = window._chat_token
+    window._on_chat_delta("清空前")
+    monkeypatch.setattr(window, "_confirm_destructive", lambda *a: True)
+    mcp = Mock()
+    monkeypatch.setattr(window, "mcp_client", mcp, raising=False)
+    provider = Mock()
+
+    def generate(*args, **kwargs):
+        getattr(window, action)(window.topic_list.currentItem())
+        return ChatResult(tool_calls=[ToolCall(id="a", name="list_projects", arguments={})])
+
+    provider.chat_with_tools.side_effect = generate
+    registry = CountingRegistry()
+    assert window._tool_loop(provider, [], [], 3, registry, None, token=token) == _CANCELLED
+    assert not registry.calls and provider.chat_with_tools.call_count == 1
+    mcp.cancel.assert_called_once()
+    window._append_reply("迟到的回复", token)
+    assert not window._chat_busy and window.send_btn.text() == "发送"
+    assert not window._stream_text and not window._stream_session
+    assert window.messages.count(sid) == 0
+    assert window.chat_display.toPlainText() == ""
 
 
 def test_deleted_topic_stops_deltas_and_tool_loop(window, services, monkeypatch):

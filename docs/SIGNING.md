@@ -119,7 +119,7 @@ Sectigo、DigiCert、SSL.com、GlobalSign 等都可以直接买：
 ```powershell
 pwsh build\build.ps1 -SkipTests -SignPfx C:\certs\yeccsh.pfx -SignPfxPassword "密码"
 # 或对已有产物单独签（含安装包）
-pwsh build\sign.ps1 -PfxPath C:\certs\yeccsh.pfx -PfxPassword "密码" -Paths dist\yeccsh-setup-0.1.0.exe -Verify
+pwsh build\sign.ps1 -PfxPath C:\certs\yeccsh.pfx -PfxPassword "密码" -Paths dist\yeccsh-setup-0.2.1.exe -Verify
 ```
 
 环境变量：`YECCSH_SIGN_PFX`、`YECCSH_SIGN_PFX_PASSWORD`。
@@ -139,7 +139,7 @@ CI 用 PFX：在 GitHub 仓库 `Settings → Secrets and variables → Actions` 
 [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\certs\yeccsh.pfx")) | Set-Clipboard
 ```
 
-配好后打 tag（`git tag v0.1.1 && git push origin v0.1.1`）即可：workflow 会把 PFX 解码到 runner 的临时目录，构建时签 `dist\yeccsh\yeccsh.exe`（在打 zip 之前），编译完安装包后再签 `dist\yeccsh-setup-*.exe`，最后删除 PFX 并重新生成 SHA256SUMS。
+发布与源码版本相符的标签后，工作流会将 PFX 解码至临时目录，在生成便携 ZIP 前签署桌面端和 MCP 服务端。编译安装包后会签署安装包、清理证书并重新生成校验和。
 
 ### 5.3 方式 C：Azure Trusted Signing（云签名，推荐用于 CI）
 
@@ -157,7 +157,7 @@ CI 里用到的 6 个 secret：
 服务主体需要被授予 Trusted Signing 的签名角色（如 `Trusted Signing Certificate Profile Signer`）。6 个 secret 齐了，workflow 会：
 
 1. `dotnet tool install --global trusted-signing-cli`
-2. 用 `trusted-signing-cli -e <endpoint> -a <account> -c <profile> -d <描述> <文件>` 签 `dist\yeccsh\yeccsh.exe`（在打 zip / 编译安装包之前），然后重打便携版 zip
+2. 用 `trusted-signing-cli -e <endpoint> -a <account> -c <profile> -d <描述> <文件>` 签 `dist\yeccsh\yeccsh.exe` 和 `dist\yeccsh\yeccsh-mcp.exe`（在打 zip / 编译安装包之前），然后重打便携版 zip
 3. 安装包编译后再签 `dist\yeccsh-setup-*.exe`
 4. 最后重新生成 SHA256SUMS
 
@@ -196,7 +196,7 @@ signtool verify /pa /v dist\yeccsh\yeccsh.exe
 Get-AuthenticodeSignature dist\yeccsh\yeccsh.exe | Format-List Status, StatusMessage, SignerCertificate
 
 # 安装包同样
-signtool verify /pa /v dist\yeccsh-setup-0.1.0.exe
+signtool verify /pa /v dist\yeccsh-setup-0.2.1.exe
 ```
 
 图形界面：右键 exe → 属性 → **数字签名** 选项卡，应能看到你的主体名；双击条目 → 「查看证书」→ 「详细信息」里能看到**时间戳**。

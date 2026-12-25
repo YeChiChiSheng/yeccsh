@@ -9,6 +9,7 @@ import shutil
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -38,7 +39,7 @@ _ID_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
 
 def _valid_id(doc_id) -> bool:
     """id 是否合规（8 位十六进制）。"""
-    return isinstance(doc_id, str) and _ID_RE.match(doc_id) is not None
+    return isinstance(doc_id, str) and _ID_RE.fullmatch(doc_id) is not None
 
 
 class _TextCache:
@@ -301,8 +302,15 @@ class KnowledgeService:
             entry["index_note"] = "条目 id 不合规，未建立正文索引（可重新入库修复）"
             return False
         try:
-            index_path.write_text(text, encoding="utf-8")
+            # 独立的 MCP 进程也会读索引，避免它读到一半写入的正文。
+            tmp = index_path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(index_path)
         except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                log.warning("索引临时文件清理失败")
             log.error("写入索引文本失败（%s）：%s", source.name, exc)
             entry["indexed"] = False
             entry["chars"] = 0
@@ -358,6 +366,27 @@ class KnowledgeService:
         dest.write_text(text, encoding="utf-8")
         return self._register(dest, project_id)
 
+    def _refresh_index(self, entry: dict) -> bool:
+        path = self._entry_source(entry)
+        if path is None or not path.exists():
+            entry["indexed"] = False
+            entry["chars"] = 0
+            entry["index_note"] = ("原始文件已不存在" if path is not None
+                                   else "原始文件路径无效或不在知识库目录内")
+            ok = False
+        else:
+            ok = self._build_index(entry, path)
+        doc_id = entry["id"]
+        self._cache.drop(doc_id)
+        if not ok:
+            index_path = self._index_path(doc_id)
+            if index_path is not None:
+                try:
+                    index_path.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("未能清理失效的索引：%s", doc_id)
+        return ok
+
     def reindex(self, doc_id: str) -> bool:
         """重新抽取某份文档的正文（解析在锁外做，不阻塞其它线程）。"""
         with _manifest_lock:
@@ -366,23 +395,10 @@ class KnowledgeService:
             if entry is None:
                 return False
             if self._ensure_id(entry):
+                doc_id = entry["id"]
                 self._save_manifest(manifest)
 
-        path = self._entry_source(entry)
-        if path is None or not path.exists():
-            note = "原始文件已不存在" if path is not None else "原始文件路径无效或不在知识库目录内"
-            with _manifest_lock:
-                manifest = self._load_manifest()
-                for d in manifest:
-                    if d.get("id") == doc_id:
-                        d["indexed"] = False
-                        d["chars"] = 0
-                        d["index_note"] = note
-                self._save_manifest(manifest)
-            return False
-
-        ok = self._build_index(entry, path)
-        self._cache.drop(doc_id)
+        ok = self._refresh_index(entry)
         with _manifest_lock:
             manifest = self._load_manifest()
             for i, d in enumerate(manifest):
@@ -390,7 +406,8 @@ class KnowledgeService:
                     manifest[i] = entry
                     break
             else:
-                manifest.append(entry)
+                # 索引期间文档已被删除，不能把快照写回清单。
+                return False
             self._save_manifest(manifest)
         return ok
 
@@ -413,16 +430,8 @@ class KnowledgeService:
             # 否则下面回写 updates 时会 KeyError 打断整批重建。
             original_id = str(entry.get("id") or "")
             changed = self._ensure_id(entry)
-            path = self._entry_source(entry)
-            if path is None or not path.exists():
-                entry["indexed"] = False
-                entry["chars"] = 0
-                entry["index_note"] = ("原始文件已不存在" if path is not None
-                                       else "原始文件路径无效或不在知识库目录内")
-                stats["failed"] += 1
-            elif self._build_index(entry, path):
+            if self._refresh_index(entry):
                 stats["done"] += 1
-                self._cache.drop(entry.get("id") or "")
             else:
                 stats["failed"] += 1
             # 回写按清单里的原 id 命中；id 是本次补出来的条目才用新 id
@@ -480,7 +489,9 @@ class KnowledgeService:
 
     # ---- 检索 ----------------------------------------------------------
     def _document_text(self, doc: dict) -> str | None:
-        """读正文索引：只看索引文件是否存在，不受清单标志位影响（兼容旧条目）。"""
+        """重建失败后即使旧索引文件仍被占用，也不能再提供旧正文。"""
+        if doc.get("indexed") is not True:
+            return None
         doc_id = doc.get("id") or ""
         if not doc_id:
             return None
@@ -498,59 +509,15 @@ class KnowledgeService:
         self._cache.put(doc_id, text)
         return text
 
-    def search(self, query: str, limit: int = 5) -> list[dict]:
-        """按文件名与正文检索，返回带评分与片段的文档列表。"""
-        with _manifest_lock:
-            manifest = [dict(d) for d in self._load_manifest()]
-        tokens = tokenize(query)
-        if not tokens:
-            return manifest[:limit]
-
-        whole = (query or "").strip().lower()
-        scored: list[dict] = []
-        for d in manifest:
-            name = (d.get("name") or "").lower()
-            score = 0.0
-            snippet = ""
-            first_pos = -1
-
-            name_hits = sum(1 for t in tokens if t in name)
-            if name_hits:
-                score += 1.0 + 2.0 * name_hits
-            if whole and whole in name:
-                score += 3.0
-
-            text = self._document_text(d)
-            if text:
-                low = text.lower()
-                matched = 0
-                hits = 0
-                for token in tokens:
-                    count = low.count(token)
-                    if count:
-                        matched += 1
-                        hits += count
-                        pos = low.find(token)
-                        if pos >= 0 and (first_pos < 0 or pos < first_pos):
-                            first_pos = pos
-                if matched:
-                    # 命中关键词比例 + 命中次数（对数压缩，避免长文档刷分）
-                    score += 1.0 + 3.0 * (matched / len(tokens))
-                    score += min(3.0, math.log2(hits + 1))
-                if whole and whole in low:
-                    score += 4.0
-                if first_pos >= 0:
-                    start = max(0, first_pos - 60)
-                    snippet = text[start:first_pos + 440].replace("\n", " ").strip()
-
-            if score > 0:
-                item = dict(d)
-                item["score"] = round(score, 2)
-                item["snippet"] = snippet
-                scored.append(item)
-
-        scored.sort(key=lambda x: -x["score"])
-        return scored[:limit]
+    def search(self, query: str, limit: int = 5, project_id: str | None = None) -> list[dict]:
+        """先限定项目，再读索引和排序。未指定项目时检索全部文档。"""
+        manifest = self.list_documents()
+        if project_id is not None:
+            if not project_id:
+                return []
+            manifest = [d for d in manifest
+                        if d.get("project_id") == project_id and not d.get("rebuilt")]
+        return rank_documents(manifest, query, limit, self._document_text)
 
     # ---- 概览 ----------------------------------------------------------
     def stats(self) -> dict:
@@ -563,3 +530,57 @@ class KnowledgeService:
             "missing": len(manifest) - indexed,
             "chars": sum(int(d.get("chars") or 0) for d in manifest),
         }
+
+
+def rank_documents(manifest: list[dict], query: str, limit: int,
+                   read_text: Callable[[dict], str | None]) -> list[dict]:
+    """只对调用方已授权的文档评分。桌面端与只读 MCP 进程各自负责读索引。"""
+    tokens = tokenize(query)
+    if not tokens:
+        return manifest[:limit]
+
+    whole = (query or "").strip().lower()
+    scored: list[dict] = []
+    for d in manifest:
+        name = (d.get("name") or "").lower()
+        score = 0.0
+        snippet = ""
+        first_pos = -1
+
+        name_hits = sum(1 for t in tokens if t in name)
+        if name_hits:
+            score += 1.0 + 2.0 * name_hits
+        if whole and whole in name:
+            score += 3.0
+
+        text = read_text(d)
+        if text:
+            low = text.lower()
+            matched = 0
+            hits = 0
+            for token in tokens:
+                count = low.count(token)
+                if count:
+                    matched += 1
+                    hits += count
+                    pos = low.find(token)
+                    if pos >= 0 and (first_pos < 0 or pos < first_pos):
+                        first_pos = pos
+            if matched:
+                # 命中关键词比例 + 命中次数（对数压缩，避免长文档刷分）
+                score += 1.0 + 3.0 * (matched / len(tokens))
+                score += min(3.0, math.log2(hits + 1))
+            if whole and whole in low:
+                score += 4.0
+            if first_pos >= 0:
+                start = max(0, first_pos - 60)
+                snippet = text[start:first_pos + 440].replace("\n", " ").strip()
+
+        if score > 0:
+            item = dict(d)
+            item["score"] = round(score, 2)
+            item["snippet"] = snippet
+            scored.append(item)
+
+    scored.sort(key=lambda x: -x["score"])
+    return scored[:limit]

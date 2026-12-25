@@ -25,6 +25,7 @@ from .. import paths
 from . import activity
 from .clock import clock
 from .redact import looks_like_secret, redact_secrets
+from .mcp_client import available_tools
 
 log = logging.getLogger(__name__)
 
@@ -307,11 +308,15 @@ def call_key(name: str, args: dict, resolve_path=None) -> str:
 
 
 class ToolRegistry:
-    def __init__(self, config, knowledge=None, wechat=None, confirmer=None):
+    def __init__(self, config, knowledge=None, wechat=None, confirmer=None, *,
+                 project_id="default", mcp_client=None):
         self.config = config
         self.knowledge = knowledge
         self.wechat = wechat
         self.confirmer = confirmer
+        self.project_id = project_id
+        self.mcp_client = mcp_client
+        self.routes = available_tools(config) if mcp_client else {}
 
     # ---- 配置 ----------------------------------------------------------
     def tools_enabled(self) -> bool:
@@ -367,16 +372,30 @@ class ToolRegistry:
                     "parameters": definition["parameters"],
                 },
             })
+        if self.tools_enabled():
+            current = available_tools(self.config)
+            for alias, (server, tool) in self.routes.items():
+                if current.get(alias) != (server, tool):
+                    continue
+                specs.append({"type": "function", "function": {
+                    "name": alias, "description": f"MCP · {server['name']} · {tool['name']} "
+                                                  + str(tool.get("description", ""))[:500],
+                    "parameters": tool["schema"],
+                }})
         return specs
 
     # ---- 执行 ----------------------------------------------------------
     def call_key(self, name: str, args: dict) -> str:
         """工具调用判重键（参数按本 registry 的工作目录归一化）。"""
+        if name in self.routes:
+            return f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
         return call_key(name, args, self.resolve)
 
     def call(self, name: str, args: dict) -> tuple[bool, str]:
         """执行工具，返回 (是否成功, 给模型看的文本结果)。"""
         args = args or {}
+        if name in self.routes:
+            return self._call_mcp(name, args)
         if name not in _DEFINITIONS:
             return False, f"未知工具：{name}"
         if not self.is_allowed(name):
@@ -396,8 +415,23 @@ class ToolRegistry:
             log.exception("工具 %s 执行异常", name)
             return False, f"执行异常：{exc}"
 
-    def _confirm(self, name: str, args: dict) -> bool:
-        summary = self.describe(name, args)
+    def _call_mcp(self, name, args):
+        route = self.routes[name]
+        server, tool = route
+        if not self.tools_enabled() or available_tools(self.config).get(name) != route:
+            return False, "MCP 工具已停用。"
+        target = server.get("url") or server.get("command")
+        summary = (f"MCP · {server['name']} / {tool['name']}\n{target}\n"
+                   "以下参数会交给外部服务，调用结果会发给当前模型。\n"
+                   + _short(json.dumps(args, ensure_ascii=False), 350))
+        if not self._confirm(name, args, summary):
+            return False, "未授权本次 MCP 调用。"
+        if not self.tools_enabled() or available_tools(self.config).get(name) != route:
+            return False, "MCP 工具设置已经更改，请重新提问。"
+        return self.mcp_client.call(server, tool["name"], args)
+
+    def _confirm(self, name: str, args: dict, summary: str = "") -> bool:
+        summary = summary or self.describe(name, args)
         if self.confirmer is None:
             log.warning("没有确认通道，拒绝执行有副作用的工具：%s", name)
             return False
@@ -609,7 +643,8 @@ class ToolRegistry:
             limit = int(args.get("limit") or 5)
         except (TypeError, ValueError):
             limit = 5
-        hits = self.knowledge.search(query, limit=max(1, min(limit, 10)))
+        pid = None if self.config.section("tools").get("all_projects") else self.project_id
+        hits = self.knowledge.search(query, limit=max(1, min(limit, 10)), project_id=pid)
         if not hits:
             return f"知识库里没有找到与「{query}」相关的内容。"
         lines = [f"命中 {len(hits)} 份文档："]
@@ -643,7 +678,8 @@ class ToolRegistry:
             limit = 50
         limit = max(1, min(limit, 200))
         since = (clock.now() - timedelta(days=days)).isoformat(timespec="seconds")
-        entries = activity.read_activities(since=since, limit=limit)
+        entries = [e for e in activity.read_activities(since=since)
+                   if e.get("project") == self.project_id][-limit:]
         if not entries:
             return f"最近 {days} 天没有活动记录。"
         projects = {p.get("id"): p.get("name") for p in (self.config.get_projects() or [])}
@@ -738,8 +774,10 @@ class ToolRegistry:
         return f"已发送给「{contact}」：{_short(text, 100)}"
 
 
-def build_registry(config, knowledge=None, wechat=None, confirmer=None) -> ToolRegistry:
-    return ToolRegistry(config, knowledge=knowledge, wechat=wechat, confirmer=confirmer)
+def build_registry(config, knowledge=None, wechat=None, confirmer=None, *,
+                   project_id="default", mcp_client=None) -> ToolRegistry:
+    return ToolRegistry(config, knowledge=knowledge, wechat=wechat, confirmer=confirmer,
+                        project_id=project_id, mcp_client=mcp_client)
 
 
 def parse_arguments(raw: str) -> dict:

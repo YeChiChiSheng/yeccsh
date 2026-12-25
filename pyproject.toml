@@ -31,6 +31,9 @@ dependencies = [
     "python-socks==3.1.1",
     "PySocks==1.7.1",
     "pywin32==312",
+    "mcp==1.30.0",
+    "httpx==0.28.1",
+    "pyzipper==0.4.0",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +51,7 @@ Changelog = "https://github.com/YeChiChiSheng/yeccsh/blob/main/CHANGELOG.md"
 
 [project.scripts]
 yeccsh = "app:main"
+yeccsh-mcp = "yeccsh.mcp_server:main"
 
 [tool.setuptools]
 py-modules = ["app"]

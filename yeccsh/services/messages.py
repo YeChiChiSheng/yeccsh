@@ -22,7 +22,7 @@ from .clock import clock
 log = logging.getLogger(__name__)
 
 # 允许落盘的字段（微信原始对象等其他内容一律丢弃）
-_FIELDS = ("ts", "direction", "sender", "name", "content", "type", "img", "chat")
+_FIELDS = ("ts", "direction", "sender", "name", "content", "type", "img", "chat", "source", "chat_id")
 # 内存里最多缓存多少个话题的消息
 _MAX_CACHED_SESSIONS = 20
 

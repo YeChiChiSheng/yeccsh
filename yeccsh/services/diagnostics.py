@@ -4,9 +4,8 @@
 手机号，数据目录里还有消息正文和知识库原件。这个模块只打包「排障够用」的部分：
 
 - `environment.txt`：版本、Python、平台、是否冻结、依赖版本 —— 全是可以公开的；
-- `config.redacted.json`：配置结构（模型名、base_url、主题、工具开关……），
-  密钥字段先显式清空，再对整段文本过一遍 `redact_secrets()` 兜底；
-- `logs/`：`paths.logs_dir()` 下的 `*.log` 与轮转文件，逐个脱敏后写入；
+- `config.redacted.json`：仅导出排障需要的开关、数值及模型接入状态；
+- `logs/`：`paths.logs_dir()` 下的 `yeccsh.log` 与轮转文件，逐个脱敏后写入；
 - `manifest.txt`：打包清单（含被跳过的文件），方便对方确认收到了什么。
 
 **不会**打包 `data/`（消息、知识库、备份、图片、活动记录）。任何一个超过
@@ -49,13 +48,28 @@ _DEPENDENCIES = (
     ("PySocks", "PySocks"),
     ("pywin32", "pywin32"),
     ("wxauto4", "wxauto4"),
+    ("mcp", "mcp"),
+    ("pyzipper", "pyzipper"),
 )
 
-# 需要显式清空的机密字段：providers[].api_key 与 telegram 的 api_hash/phone
-_TELEGRAM_SECRETS = ("api_hash", "phone")
+# 仅收集这些已知选项里的布尔值和整数，排除路径、服务器参数、联系人及话题等自由文本。
+_PUBLIC_OPTIONS = {
+    "backup": ("encrypt", "retention_months", "auto_backup", "include_knowledge"),
+    "chat": ("history_turns", "stream"),
+    "privacy": ("log_message_content", "require_dpapi"),
+    "telegram": ("enabled", "sync_history", "history_limit"),
+    "wechat": ("enabled", "auto_download_docs"),
+    "tools": ("enabled", "auto_knowledge", "all_projects", "list_dir", "read_file",
+              "search_knowledge", "list_projects", "recent_activity", "write_file",
+              "run_command", "send_wechat_message", "max_rounds"),
+    "analysis": ("enabled", "daily_summary", "max_messages", "max_chars"),
+}
 
 # 日志文件名：yeccsh.log、yeccsh.log.1（RotatingFileHandler 的轮转命名）
-_LOG_NAME_RE = re.compile(r"\.log(\.\d+)?$", re.IGNORECASE)
+_LOG_NAME_RE = re.compile(r"yeccsh\.log(\.\d+)?", re.IGNORECASE)
+_CONTACT_LOG = re.compile(
+    r"(已发送微信消息给 |已通过 Telegram 发送消息给 |已订阅微信会话：|订阅会话 |补同步会话「).*"
+)
 
 
 def _dependency_versions() -> list[tuple[str, str]]:
@@ -83,8 +97,6 @@ def environment_text() -> str:
         f"平台：{platform.platform()}",
         f"系统架构：{platform.machine() or '未知'} / {platform.architecture()[0]}",
         f"是否打包发行版：{'是' if frozen else '否（从源码运行）'}",
-        f"存储根目录：{paths.storage_root()}",
-        f"日志目录：{paths.logs_dir()}",
         "",
         "依赖版本：",
     ]
@@ -93,55 +105,30 @@ def environment_text() -> str:
     return "\n".join(lines) + "\n"
 
 
-def _cleared_config(config: Config) -> dict:
-    """配置的深拷贝，并把机密字段显式清空（结构保留，方便看设置是否符合预期）。"""
-    data = json.loads(json.dumps(config.data, default=str))
-    for provider in data.get("providers") or []:
-        if isinstance(provider, dict) and "api_key" in provider:
-            provider["api_key"] = ""
-    telegram = data.get("telegram")
-    if isinstance(telegram, dict):
-        for key in _TELEGRAM_SECRETS:
-            if key in telegram:
-                telegram[key] = ""
-    return data
-
-
-def _redact_values(node):
-    """逐值脱敏（只在整段文本脱敏破坏 JSON 时才用到）。"""
-    if isinstance(node, dict):
-        return {k: _redact_values(v) for k, v in node.items()}
-    if isinstance(node, list):
-        return [_redact_values(v) for v in node]
-    if isinstance(node, str):
-        return redact_secrets(node)
-    return node
-
-
 def redacted_config_text(config: Config) -> str:
-    """导出配置文本：先清空机密字段，再整段脱敏；结果必须仍是合法 JSON。
-
-    整段 `redact_secrets()` 可能把 `"token": "abcdef"` 这类赋值连引号一起换成
-    裸 `***`（正则本来是为纯文本设计的），那样 JSON 就坏了。所以脱敏后校验一次，
-    不合法就退回「逐值脱敏」——机密字段此时已经是空串，双保险仍然生效。
-    """
-    data = _cleared_config(config)
-    text = redact_secrets(json.dumps(data, ensure_ascii=False, indent=2))
-    try:
-        json.loads(text)
-    except ValueError:
-        log.debug("整段脱敏后配置不是合法 JSON，改为逐值脱敏")
-        text = json.dumps(_redact_values(data), ensure_ascii=False, indent=2)
-    return text
+    """仅生成排障所需信息，禁止复制用户的配置对象。"""
+    theme = config.get("theme")
+    data = {"theme": theme if theme in ("dark", "light") else "unknown"}
+    for section, keys in _PUBLIC_OPTIONS.items():
+        cfg = config.section(section)
+        data[section] = {k: cfg[k] for k in keys if type(cfg.get(k)) in (bool, int)}
+    data["providers"] = [
+        {"type": p["type"] if p.get("type") in ("openai", "ollama") else "unknown",
+         "has_model": bool(p.get("model")), "has_url": bool(p.get("base_url")),
+         "has_key": bool(p.get("api_key"))}
+        for p in config.get("providers", []) if isinstance(p, dict)
+    ]
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def log_files(logs_dir: Path | None = None) -> list[Path]:
-    """日志目录下的 `*.log` 与轮转文件（不递归，绝不进 data/）。"""
+    """仅取本应用的日志与轮转文件。"""
     root = Path(logs_dir) if logs_dir is not None else paths.logs_dir()
     try:
         if not root.is_dir():
             return []
-        items = [p for p in root.iterdir() if p.is_file() and _LOG_NAME_RE.search(p.name)]
+        items = [p for p in root.iterdir() if _LOG_NAME_RE.fullmatch(p.name)
+                 and not p.is_symlink() and p.is_file()]
     except OSError as exc:
         log.warning("读取日志目录失败：%s", exc)
         return []
@@ -178,7 +165,7 @@ def _ensure_writable(directory: Path) -> None:
             pass
 
 
-def _read_log_text(path: Path) -> tuple[str | None, int]:
+def _read_log_text(path: Path, private_values: list[str]) -> tuple[str | None, int]:
     """读日志并按需脱敏；返回（脱敏后文本或 None, 原始字节数）。
 
     None 表示不是 UTF-8 文本日志（二进制/编码错乱），调用方跳过并在 manifest 记录。
@@ -188,6 +175,9 @@ def _read_log_text(path: Path) -> tuple[str | None, int]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None, len(raw)
+    text = _CONTACT_LOG.sub(r"\1***", text)
+    for value in private_values:
+        text = text.replace(value, "***")
     return redact_secrets(text), len(raw)
 
 
@@ -211,6 +201,10 @@ def export_bundle(dest: str | Path, config: Config,
     target = Path(dest)
     _ensure_writable(target.parent)
     root = Path(logs_dir) if logs_dir is not None else paths.logs_dir()
+    values = [holder.get(key) for _, holder, key in Config._secret_entries(config.data)]
+    values.append(config.section("telegram").get("phone"))
+    private_values = sorted({v for v in values if isinstance(v, str) and v},
+                            key=len, reverse=True)
 
     # 先写 .part，成功后改名：中途失败时用户拿到的是一个完整文件或什么都没有
     part = target.with_name(target.name + ".part")
@@ -226,23 +220,23 @@ def export_bundle(dest: str | Path, config: Config,
             cfg_text = redacted_config_text(config)
             zf.writestr("config.redacted.json", cfg_text)
             listing.append(("config.redacted.json", len(cfg_text.encode("utf-8")),
-                            "密钥字段已清空并脱敏"))
+                            "仅含排障设置与接入状态"))
 
             for path in log_files(root):
                 arcname = f"logs/{path.name}"
                 try:
                     size = path.stat().st_size
-                except OSError as exc:
-                    skipped.append((arcname, 0, f"无法读取（{exc}）"))
+                except OSError:
+                    skipped.append((arcname, 0, "无法读取"))
                     continue
                 if size > MAX_LOG_BYTES:
                     skipped.append((arcname, size,
                                     f"超过单文件上限 {_human(MAX_LOG_BYTES)}"))
                     continue
                 try:
-                    text, raw_size = _read_log_text(path)
-                except OSError as exc:
-                    skipped.append((arcname, size, f"无法读取（{exc}）"))
+                    text, raw_size = _read_log_text(path, private_values)
+                except OSError:
+                    skipped.append((arcname, size, "无法读取"))
                     continue
                 if text is None:
                     skipped.append((arcname, raw_size, "不是 UTF-8 文本日志，未打包"))
@@ -277,7 +271,7 @@ def _render_manifest(listing: list[tuple[str, int, str]],
         f"应用版本：{__version__}",
         "",
         "本包内容：环境信息、脱敏后的配置、脱敏后的日志。",
-        "不含消息正文、知识库、备份文件、图片，也不含任何 API Key。",
+        "未打包消息库、知识库、备份文件或图片。分享前请检查日志中的个人信息。",
         "",
         f"已打包文件（不含本清单，{len(listing)} 个，合计 {_human(total)}）：",
     ]

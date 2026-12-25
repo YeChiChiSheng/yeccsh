@@ -52,7 +52,7 @@ jobs:
           $line = Select-String -Path "yeccsh\__init__.py" -Pattern '^__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
           if (-not $line) { throw "无法从 yeccsh\__init__.py 读出 __version__" }
           $ver = $line.Matches[0].Groups[1].Value
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           if ($tag -like "v*" -and $tag.Substring(1) -ne $ver) {
             throw "tag $tag 与 __version__ $ver 不一致，请先更新版本号再打 tag"
           }
@@ -60,7 +60,7 @@ jobs:
           Write-Host "yeccsh 版本：$ver"
 
       # --- 代码签名（全部可选，见 docs/SIGNING.md）-------------------------
-      # PFX 必须先解码成文件：build.ps1 在打包 zip 之前签 dist\yeccsh\yeccsh.exe，
+      # PFX 必须先解码成文件，build.ps1 在打包 zip 之前签署桌面端与 MCP 服务端，
       # 这样便携版 zip 和后来的安装包里都是已签名的 exe。
       - name: 准备签名证书（PFX，可选）
         id: pfx
@@ -102,9 +102,11 @@ jobs:
           $ver = "${{ steps.version.outputs.version }}"
           $cli = Join-Path $env:USERPROFILE ".dotnet\tools\trusted-signing-cli.exe"
           if (-not (Test-Path $cli)) { throw "找不到 trusted-signing-cli.exe（dotnet tool install 失败？）" }
-          & $cli -e $env:TRUSTED_SIGNING_ENDPOINT -a $env:TRUSTED_SIGNING_ACCOUNT `
-            -c $env:TRUSTED_SIGNING_PROFILE -d "yeccsh $ver" "dist\yeccsh\yeccsh.exe"
-          if ($LASTEXITCODE -ne 0) { throw "Trusted Signing 签名 yeccsh.exe 失败（退出码 $LASTEXITCODE）" }
+          foreach ($binary in @("yeccsh.exe", "yeccsh-mcp.exe")) {
+            & $cli -e $env:TRUSTED_SIGNING_ENDPOINT -a $env:TRUSTED_SIGNING_ACCOUNT `
+              -c $env:TRUSTED_SIGNING_PROFILE -d "yeccsh $ver" "dist\yeccsh\$binary"
+            if ($LASTEXITCODE -ne 0) { throw "Trusted Signing 签名 $binary 失败（退出码 $LASTEXITCODE）" }
+          }
           $zip = "dist\yeccsh-portable-$ver.zip"
           if (Test-Path $zip) { Remove-Item $zip -Force }
           Compress-Archive -Path (Join-Path "dist\yeccsh" "*") -DestinationPath $zip -CompressionLevel Optimal
@@ -168,6 +170,7 @@ jobs:
           $targets = @(
             @{ Path = $zip; Name = "yeccsh-portable-$ver.zip" },
             @{ Path = $exe; Name = "yeccsh/yeccsh.exe" },
+            @{ Path = "dist\yeccsh\yeccsh-mcp.exe"; Name = "yeccsh/yeccsh-mcp.exe" },
             @{ Path = $setup; Name = "yeccsh-setup-$ver.exe" }
           )
           $sums = @()
@@ -190,7 +193,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: yeccsh ${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          body_path: docs/releases/${{ steps.version.outputs.version }}.md
           files: |
             dist/yeccsh-setup-*.exe
             dist/yeccsh-portable-*.zip

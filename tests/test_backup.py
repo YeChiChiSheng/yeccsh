@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import pyzipper
 
 import yeccsh.paths as paths
 from yeccsh import secret_store
@@ -59,10 +60,80 @@ def test_backup_contains_data_and_no_partial_file(config, backup, tmp_path):
     assert not any(n.endswith(".tmp") for n in names)
     assert not list(archive.parent.glob("*.part")), "备份完成后不应残留 .part 文件"
     assert archive.name.startswith("yeccsh_backup_test_")
+    assert not backup.is_encrypted(archive)
+
+
+@pytest.mark.parametrize("local_password", ["", "本机密码"])
+def test_aes_backup_restore_after_password_change(config, backup, local_password):
+    password = "示例 密码🔐"
+    config.update_section("backup", encrypt=True, password=password)
+    config.update_section("mcp", server_enabled=True, shared_projects=["work"])
+    config.update_section("wechat", activation_code="微信授权码")
+    store = MessageStore()
+    session = config.add_session("work", "备份测试")
+    store.append(session["id"], {"direction": "me", "content": "历史数据"})
+    archive = backup.backup_today("auto")
+    assert backup.is_encrypted(archive)
+    with pyzipper.AESZipFile(archive) as zf:
+        assert all(f.flag_bits & 1 and f.wz_aes_strength == 3 for f in zf.infolist())
+        zf.setpassword(password.encode())
+        raw = zf.read("config.json").decode()
+        assert password not in raw and "微信授权码" not in raw
+        assert "password" not in json.loads(raw)["backup"]
+        assert "mcp" not in json.loads(raw)
+
+    config.update_section("backup", encrypt=bool(local_password), password=local_password)
+    config.update_section("mcp", server_enabled=False, shared_projects=[])
+    config.remove_session(session["id"])
+    store.drop(session["id"])
+    safety = backup.restore(archive, password=password)
+    assert backup.is_encrypted(safety)
+    with pyzipper.AESZipFile(safety) as zf:
+        zf.setpassword((local_password or password).encode())
+        assert json.loads(zf.read("config.json"))["sessions"] == []
+    store.reload()
+    assert store.load(session["id"])[0]["content"] == "历史数据"
+    assert config.find_session(session["id"]) == session
+    assert Config().section("backup")["password"] == local_password
+    assert not Config().section("mcp")["server_enabled"]
+
+
+def test_restore_uses_local_password_and_preserves_mcp_credentials(config, backup):
+    config.update_section("backup", encrypt=True, password="本机密码")
+    config.update_section("mcp", servers=[{"id": "server", "token": "本机令牌"}])
+    config.save()
+    archive = backup.backup_today("manual")
+    backup.restore(archive, restore_config=True)
+    raw = paths.config_file().read_text(encoding="utf-8")
+    assert "本机令牌" not in raw and "本机密码" not in raw
+    assert Config().section("backup")["password"] == "本机密码"
+    assert Config().section("mcp")["servers"][0]["token"] == "本机令牌"
+
+
+def test_wrong_password_preserves_data_and_leaves_no_temporary_files(config, backup):
+    config.update_section("backup", encrypt=True, password="原密码")
+    config.save()
+    store = MessageStore()
+    store.append("s", {"direction": "me", "content": "原始消息"})
+    archive = backup.backup_today()
+    store.append("s", {"direction": "me", "content": "新增消息"})
+    before = paths.messages_file().read_bytes()
+    with pytest.raises(ValueError, match="密码"):
+        backup.restore(archive, password="错误的密码")
+    assert paths.messages_file().read_bytes() == before
+    assert backup.list_backups() == [archive]
+    assert not list(paths.app_data_dir().glob("restore_staging_*"))
+
+
+def test_requested_encryption_never_falls_back_to_plaintext(config, backup):
+    config.update_section("backup", encrypt=True, password="")
+    with pytest.raises(ValueError, match="密码"):
+        backup.backup_today("auto")
+    assert not list(backup.backup_dir().iterdir())
 
 
 def test_failed_backup_leaves_no_looks_valid_file(config, backup, monkeypatch):
-    def boom(self, target):
+    def boom(self, target, password):
         with zipfile.ZipFile(target, "w") as zf:
             zf.writestr("half.txt", "x")
         raise OSError("磁盘满了")
@@ -348,7 +419,7 @@ def test_restore_config_seals_api_key_and_api_hash(config, backup, data_home):
 
 
 def test_restore_config_seals_wechat_activation_code(config, backup, data_home):
-    """备份里若带着激活码（当前备份还没打码它），恢复时必须加密落盘。"""
+    """旧备份里若带着激活码，恢复时必须加密落盘。"""
     archive = paths.backups_dir() / "wechat.zip"
     payload = {"wechat": {"enabled": True, "activation_code": "WX-ACTIVATE-123"}}
     with zipfile.ZipFile(archive, "w") as zf:
@@ -362,6 +433,94 @@ def test_restore_config_seals_wechat_activation_code(config, backup, data_home):
     assert secret_store.is_sealed(on_disk["wechat"]["activation_code"])
     assert secret_store.unseal(on_disk["wechat"]["activation_code"]) == "WX-ACTIVATE-123"
     assert on_disk["wechat"]["enabled"] is True
+
+
+def test_restore_legacy_archive_keeps_newer_local_activation(config, backup):
+    config.update_section("wechat", activation_code="WX-CURRENT")
+    config.save()
+    archive = paths.backups_dir() / "legacy.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("config.json", json.dumps({"wechat": {"activation_code": "WX-OLD"}}))
+    backup.restore(archive, restore_config=True)
+    assert Config().section("wechat")["activation_code"] == "WX-CURRENT"
+
+
+@pytest.mark.parametrize("current", ["WX-CURRENT", ""])
+def test_backup_masks_wechat_and_restores_current_activation(config, backup, current):
+    config.update_section("wechat", activation_code="WX-OLD")
+    config.save()
+    archive = backup.backup_today("wechat")
+    with zipfile.ZipFile(archive) as zf:
+        raw = zf.read("config.json")
+    assert b"WX-OLD" not in raw
+    assert json.loads(raw)["wechat"]["activation_code"] == SECRET_PLACEHOLDER
+    assert json.loads(raw)["_redacted"] is True
+    assert config.section("wechat")["activation_code"] == "WX-OLD"
+    config.update_section("wechat", activation_code=current)
+    config.save()
+    backup.restore(archive, restore_config=True)
+    assert Config().section("wechat")["activation_code"] == current
+    assert SECRET_PLACEHOLDER not in paths.config_file().read_text(encoding="utf-8")
+
+
+def test_restore_recovers_deleted_projects_and_sessions_without_replacing_settings(config, backup):
+    store = MessageStore()
+    topic = config.add_session("work", "旧话题", "联系人")
+    topic.update(source="telegram", chat_id="2468")
+    config.save()
+    store.append(topic["id"], {"direction": "in", "content": "历史消息"})
+    archive = backup.backup_today("conversation")
+    store.drop(topic["id"])
+    config.remove_session(topic["id"])
+    config.remove_project("work")
+    config.rename_project("default", "新名称")
+    keep = config.add_session("default", "新增话题")
+    _with_secret(config)
+    backup.restore(archive)
+    store.reload()
+    assert store.load(topic["id"])[0]["content"] == "历史消息"
+    for cfg in (config, Config()):
+        assert cfg.get_projects()[0]["name"] == "新名称"
+        assert [p["id"] for p in cfg.get_projects()] == ["default", "work"]
+        assert cfg.find_session(keep["id"]) == keep
+        assert cfg.find_session(topic["id"]) == topic
+        assert cfg.get("providers")[0]["api_key"] == "sk-secret-test"
+    assert "sk-secret-test" not in paths.config_file().read_text(encoding="utf-8")
+
+
+def test_restore_missing_topic_rolls_back_on_config_failure(config, backup, monkeypatch):
+    topic = config.add_session("default", "会话")
+    store = MessageStore()
+    store.append(topic["id"], {"direction": "me", "content": "先前消息"})
+    archive = backup.backup_today("conversation")
+    store.drop(topic["id"])
+    config.remove_session(topic["id"])
+    before = paths.config_file().read_bytes()
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if Path(dst) == paths.config_file() and Path(src).name != "config.json":
+            raise OSError("模拟保存失败")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="模拟保存失败"):
+        backup.restore(archive)
+    assert not config.find_session(topic["id"])
+    assert paths.config_file().read_bytes() == before
+    assert not MessageStore().load(topic["id"])
+
+
+def test_restore_rejects_invalid_topic_metadata_before_writing_data(config, backup):
+    archive = paths.backups_dir() / "invalid-topic.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        payload = {"sessions": [{"id": "new", "project_id": "default", "title": []}]}
+        zf.writestr("config.json", json.dumps(payload))
+        zf.writestr("data/entry.txt", "无效目录")
+    with pytest.raises(ValueError):
+        backup.restore(archive)
+    assert not (paths.data_dir() / "entry.txt").exists()
+    assert not config.find_session("new")
 
 
 def test_restore_creates_safety_backup(config, backup):

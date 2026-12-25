@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__, paths
+from .. import __version__, paths, secret_store
 from ..config import Config
 from ..services.clock import clock, resync_system_time
 from ..services import fonts as font_service
@@ -299,6 +300,18 @@ class DataPage(QWidget):
         self.include_knowledge_cb = QCheckBox("备份时包含知识库原件（占空间较大时可以关掉）")
         rg.addRow("", self.include_knowledge_cb)
 
+        encryption_row = QHBoxLayout()
+        self.encrypt_cb = QCheckBox("使用 AES-256 加密备份")
+        self.password_btn = QPushButton("修改密码…")
+        encryption_row.addWidget(self.encrypt_cb)
+        encryption_row.addWidget(self.password_btn)
+        encryption_row.addStretch(1)
+        rg.addRow("备份加密：", encryption_row)
+        self.encryption_hint = QLabel()
+        self.encryption_hint.setObjectName("hint")
+        self.encryption_hint.setWordWrap(True)
+        rg.addRow("", self.encryption_hint)
+
         backup_row = QHBoxLayout()
         self.dir_edit = QLineEdit()
         self.dir_edit.setPlaceholderText("默认 %APPDATA%/yeccsh/backups")
@@ -328,6 +341,11 @@ class DataPage(QWidget):
         self.export_msgs_cb = QCheckBox("导出 Markdown 时包含话题对话记录")
         pg.addWidget(self.log_content_cb)
         pg.addWidget(self.export_msgs_cb)
+        self.require_dpapi_cb = QCheckBox("禁止系统加密不可用时明文保存凭据")
+        self.dpapi_hint = QLabel()
+        self.dpapi_hint.setWordWrap(True)
+        pg.addWidget(self.require_dpapi_cb)
+        pg.addWidget(self.dpapi_hint)
         layout.addWidget(privacy_group)
 
         wechat_group = QGroupBox("微信授权（wxautox4 Plus）")
@@ -344,7 +362,7 @@ class DataPage(QWidget):
         self.activation_edit = QLineEdit()
         self.activation_edit.setEchoMode(QLineEdit.Password)
         self.activation_edit.setPlaceholderText("粘贴激活码套餐")
-        self.activation_edit.setToolTip("激活码套餐属于密钥，只会以 DPAPI 加密形式保存在本机")
+        self.activation_edit.setToolTip("激活码保存在本机，凭据保护方式见上方隐私设置")
         self.activation_save_btn = QPushButton("保存并激活")
         self.license_notice_btn = QPushButton("查看授权说明")
         license_row.addWidget(self.activation_edit, 1)
@@ -364,7 +382,7 @@ class DataPage(QWidget):
         self.diagnostics_btn.setToolTip(
             "把环境信息、脱敏后的配置与脱敏后的日志打包成一个 zip，方便发给开发者定位问题"
         )
-        diag_hint = QLabel("日志与脱敏配置，不含聊天记录/知识库/密钥")
+        diag_hint = QLabel("包含脱敏日志和配置摘要。分享前请检查日志中的路径、联系人等信息。")
         diag_hint.setObjectName("hint")
         diag_hint.setWordWrap(True)
         dg.addWidget(self.diagnostics_btn)
@@ -428,6 +446,9 @@ class DataPage(QWidget):
         self.delete_backup_btn.clicked.connect(self._delete_backup)
         self.retention_spin.valueChanged.connect(self._on_retention)
         self.include_knowledge_cb.toggled.connect(self._on_include_knowledge)
+        self.encrypt_cb.clicked.connect(self._set_backup_encryption)
+        self.password_btn.clicked.connect(lambda: self._set_backup_encryption(True))
+        self.require_dpapi_cb.clicked.connect(self._set_require_dpapi)
         self.dir_edit.editingFinished.connect(self._on_dir)
         self.storage_edit.editingFinished.connect(self._on_storage)
         self.log_content_cb.toggled.connect(self._on_log_content)
@@ -450,6 +471,7 @@ class DataPage(QWidget):
         cfg = self.config.section("backup")
         self.retention_spin.setValue(int(cfg.get("retention_months", 12)))
         self.include_knowledge_cb.setChecked(bool(cfg.get("include_knowledge", True)))
+        self._refresh_protection()
         self.dir_edit.setText(cfg.get("dir", ""))
         self.storage_edit.setText(self.config.storage_root())
         self.log_content_cb.setChecked(self.config.log_message_content())
@@ -463,6 +485,77 @@ class DataPage(QWidget):
 
     def _on_include_knowledge(self, checked: bool) -> None:
         self._update_backup_cfg(include_knowledge=checked)
+
+    def _refresh_protection(self) -> None:
+        cfg = self.config.section("backup")
+        encrypted = bool(cfg.get("encrypt"))
+        self.encrypt_cb.setChecked(encrypted)
+        self.password_btn.setEnabled(encrypted)
+        if encrypted and not cfg.get("password"):
+            self.encryption_hint.setText("无法读取备份密码。请重新设置密码后再备份。")
+        elif encrypted:
+            self.encryption_hint.setText(
+                "新备份将加密文件内容，文件名仍可见。旧备份仍需原密码，请妥善保存。"
+            )
+        else:
+            self.encryption_hint.setText("普通 ZIP 未加密，可能包含聊天记录和知识库。请妥善保管。")
+        strict = bool(self.config.section("privacy").get("require_dpapi"))
+        self.require_dpapi_cb.setChecked(strict)
+        if secret_store.protection_available():
+            self.dpapi_hint.setText("Windows 凭据加密（DPAPI）可用。")
+        elif strict:
+            self.dpapi_hint.setText("⚠ Windows DPAPI 不可用，已阻止明文保存凭据。")
+        else:
+            self.dpapi_hint.setText("⚠ Windows DPAPI 不可用，部分凭据可能以明文保存。")
+
+    def _save_protection(self, section: str, **changes) -> None:
+        old = self.config.section(section)
+        try:
+            self.config.update_section(section, **changes)
+            self.config.save()
+        except Exception as exc:
+            self.config.update_section(section, **{key: old.get(key) for key in changes})
+            QMessageBox.warning(self, "保存失败", f"已保留原设置。\n{exc}")
+
+    def _set_require_dpapi(self, checked: bool) -> None:
+        self._save_protection("privacy", require_dpapi=checked)
+        self._refresh_protection()
+
+    def _set_backup_encryption(self, enabled: bool) -> None:
+        try:
+            if not enabled:
+                confirm = QMessageBox.question(
+                    self, "关闭备份加密",
+                    "将清除本机保存的备份密码，此后的新备份不再加密。"
+                    "已有加密备份仍需原密码才能恢复。确定关闭吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if confirm == QMessageBox.Yes:
+                    self._save_protection("backup", encrypt=False, password="")
+                return
+            if not secret_store.protection_available():
+                QMessageBox.warning(self, "无法保存备份密码", "请先恢复 Windows DPAPI 加密功能。")
+                return
+            password, accepted = QInputDialog.getText(
+                self, "设置备份密码",
+                "请输入新密码。密码仅用于新备份，遗失后无法找回。", QLineEdit.Password,
+            )
+            if not accepted:
+                return
+            if not password.strip():
+                QMessageBox.warning(self, "未保存", "备份密码不能为空。")
+                return
+            repeat, accepted = QInputDialog.getText(
+                self, "确认备份密码", "请再次输入新密码。", QLineEdit.Password,
+            )
+            if not accepted:
+                return
+            if repeat != password:
+                QMessageBox.warning(self, "未保存", "两次输入的密码不一致，请重新设置。")
+                return
+            self._save_protection("backup", encrypt=True, password=password)
+        finally:
+            self._refresh_protection()
 
     # ---- 时间校准 -------------------------------------------------------
     def _load_clock_settings(self) -> None:
@@ -718,7 +811,9 @@ class DataPage(QWidget):
     def _do_backup(self) -> None:
         try:
             p = self.backup.backup_today("manual")
-            QMessageBox.information(self, "备份完成", f"已备份到：\n{p}")
+            protection = ("文件内容已加密。" if self.config.section("backup").get("encrypt")
+                          else "此备份未加密，请妥善保管。")
+            QMessageBox.information(self, "备份完成", f"已备份到：\n{p}\n\n{protection}")
             self._refresh_list()
         except Exception as exc:
             log.exception("备份失败")
@@ -730,16 +825,41 @@ class DataPage(QWidget):
         )
         if not path:
             return
+        try:
+            encrypted = self.backup.is_encrypted(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "无法打开备份", str(exc))
+            return
+        password = None
+        if encrypted:
+            password, accepted = QInputDialog.getText(
+                self, "恢复加密备份", "请输入创建这份备份时使用的密码。", QLineEdit.Password,
+            )
+            if not accepted:
+                return
+            if not password:
+                QMessageBox.warning(self, "未恢复", "备份密码不能为空。")
+                return
+        if self.config.section("backup").get("encrypt"):
+            safety_note = "恢复前的安全备份将使用本机当前设置的备份密码加密。"
+        elif encrypted:
+            safety_note = "恢复前的安全备份将使用本次输入的密码加密，请妥善保存密码。"
+        else:
+            safety_note = "恢复前将自动生成一份未加密的安全备份。"
         confirm = QMessageBox.question(
             self, "确认恢复",
-            "将用备份内容覆盖当前的消息记录、活动日志与知识库文件"
-            "（恢复前会自动做一次安全备份）。\n\n"
-            "当前的模型设置与 API Key 不受影响。是否继续？"
+            "将用备份覆盖对应的消息记录、活动日志和知识库文件，并补回缺失的项目和话题。"
+            "保留本机当前的模型设置、API Key 和其他偏好。\n\n"
+            f"{safety_note}\n\n是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if confirm != QMessageBox.Yes:
             return
         try:
-            safety = self.backup.restore(path)
+            safety = self.backup.restore(path, password=password)
+        except ValueError as exc:
+            QMessageBox.critical(self, "恢复失败", str(exc))
+            return
         except Exception as exc:
             log.exception("恢复失败")
             QMessageBox.critical(self, "恢复失败", describe_error(exc))
@@ -748,6 +868,7 @@ class DataPage(QWidget):
             self.messages.reload()
         if self._on_data_changed is not None:
             self._on_data_changed()
+        self._refresh_list()
         report = self.backup.last_report
         detail = f"已恢复 {report.get('restored', 0)} 个文件"
         if report.get("skipped"):
@@ -801,8 +922,8 @@ class DataPage(QWidget):
         QMessageBox.information(
             self, "诊断包已导出",
             f"已导出到：\n{result['path']}\n\n"
-            f"包含 {result['files']} 个文件（日志与脱敏配置，不含聊天记录/知识库/密钥）。\n"
-            "可把这个 zip 发给开发者定位问题。"
+            f"包含 {result['files']} 个文件，含脱敏日志和配置摘要。\n"
+            "分享前请检查日志中的路径、联系人、文件名和其他个人信息。"
         )
 
     def _choose_dir(self) -> None:
@@ -1323,6 +1444,7 @@ class SettingsDialog(QDialog):
         ("analysis", "本地分析"),
         ("telegram", "Telegram"),
         ("tools", "Agent 工具"),
+        ("mcp", "MCP 服务"),
         ("skills", "技能"),
         ("status", "工作台"),
     ]
@@ -1416,6 +1538,9 @@ class SettingsDialog(QDialog):
             return page
         if key == "tools":
             return ToolsPage(self.config)
+        if key == "mcp":
+            from .mcp_page import MCPPage
+            return MCPPage(self.config, getattr(self.parent(), "mcp_client", None))
         if key == "skills":
             return SkillsPage(self.config, ctx["scheduler"], ctx["wechat"],
                               ctx["knowledge"], ctx["wechat_switch"])
@@ -1472,6 +1597,18 @@ class ToolsPage(QWidget):
             self.read_boxes[name] = box
         layout.addWidget(read_group)
 
+        kb_group = QGroupBox("聊天与知识库")
+        kb_layout = QVBoxLayout(kb_group)
+        self.auto_knowledge = QCheckBox("提问时自动引用知识库摘录")
+        self.all_projects = QCheckBox("允许检索其他项目的知识库")
+        for box in (self.auto_knowledge, self.all_projects):
+            kb_layout.addWidget(box)
+        detail = QLabel("关闭知识库检索会同时停止自动引用。活动记录限当前项目，可能包含微信和 Telegram 正文。使用云端模型时，工具结果会发送到对应服务。")
+        detail.setWordWrap(True)
+        detail.setObjectName("hint")
+        kb_layout.addWidget(detail)
+        layout.addWidget(kb_group)
+
         write_group = QGroupBox("每次执行前都需确认")
         write_layout = QVBoxLayout(write_group)
         warn = QLabel("这些操作会修改文件或发出消息。命令可以访问工作目录之外的内容。")
@@ -1504,6 +1641,8 @@ class ToolsPage(QWidget):
         layout.addStretch(1)
 
         self.load()
+        self.auto_knowledge.toggled.connect(lambda v: self._update(auto_knowledge=v))
+        self.all_projects.toggled.connect(lambda v: self._update(all_projects=v))
         self.enabled_cb.toggled.connect(self._on_enabled)
         for name, box in {**self.read_boxes, **self.write_boxes}.items():
             box.toggled.connect(lambda checked, n=name: self._on_tool_toggled(n, checked))
@@ -1518,6 +1657,8 @@ class ToolsPage(QWidget):
         for name, box in {**self.read_boxes, **self.write_boxes}.items():
             default = name in _READ_TOOLS
             box.setChecked(bool(cfg.get(name, default)))
+        self.auto_knowledge.setChecked(bool(cfg.get("auto_knowledge", True)))
+        self.all_projects.setChecked(bool(cfg.get("all_projects", False)))
         self.workdir_edit.setText(str(cfg.get("workdir") or ""))
         try:
             rounds = int(cfg.get("max_rounds", 5))
@@ -1532,6 +1673,9 @@ class ToolsPage(QWidget):
             box.setEnabled(active)
         self.workdir_edit.setEnabled(active)
         self.rounds_spin.setEnabled(active)
+        allow_kb = active and self.read_boxes["search_knowledge"].isChecked()
+        self.auto_knowledge.setEnabled(allow_kb)
+        self.all_projects.setEnabled(allow_kb)
 
     def _update(self, **kw) -> None:
         self.config.update_section("tools", **kw)
@@ -1543,6 +1687,7 @@ class ToolsPage(QWidget):
 
     def _on_tool_toggled(self, name: str, checked: bool) -> None:
         self._update(**{name: checked})
+        self._sync_enabled_state()
 
     def _on_workdir(self) -> None:
         self._update(workdir=self.workdir_edit.text().strip())

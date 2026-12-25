@@ -207,7 +207,9 @@ class _HistoryMessage:
 def test_message_to_record(service):
     message = _HistoryMessage("历史消息", datetime(2026, 10, 18, 12, 0,
                                                   tzinfo=timezone.utc))
+    message.chat_id = -321
     record = asyncio.run(service._message_to_record(message, "客户群"))
+    assert record["chat_id"] == "-321"
     assert record["sender"] == "张三"
     assert record["chat"] == "客户群"
     assert record["content"] == "历史消息"
@@ -229,7 +231,7 @@ def test_history_sync_uses_watermark(service, config):
 
     class FakeClient:
         async def iter_dialogs(self, limit):
-            yield NS(name="客户群", entity=object())
+            yield NS(name="客户群", entity=object(), id=-321)
 
         def iter_messages(self, entity, limit):
             async def gen():
@@ -242,6 +244,7 @@ def test_history_sync_uses_watermark(service, config):
     asyncio.run(service._sync_history_async(FakeClient()))
 
     assert [r["content"] for r in received] == ["新消息"]
+    assert received[0]["chat_id"] == "-321"
     saved = config.section("telegram").get("last_sync_at")
     assert saved and saved.startswith("2026-10-18")
 
@@ -290,6 +293,7 @@ def test_event_to_record_maps_text_message(service):
     record = asyncio.run(service._event_to_record(event))
     assert record["sender"] == "客户-张三"
     assert record["chat"] == "项目群"
+    assert record["chat_id"] == "2"
     assert record["content"] == "合同发你了"
     assert record["direction"] == "in"
     assert record["type"] == "text"

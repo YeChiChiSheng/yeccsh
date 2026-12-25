@@ -8,9 +8,6 @@
 
 Releases: https://github.com/YeChiChiSheng/yeccsh/releases/latest
 
-Windows 发行包由 **SignPath Foundation** 提供免费代码签名
-（Windows builds are code-signed by the SignPath Foundation；申请审核中，通过后生效）。
-安装包与 exe 的签名可用 `signtool verify /pa /v` 或文件属性 → 数字签名 检查。
+便携版请完整解压，运行 `yeccsh.exe`。本机 MCP 客户端会按需启动 `yeccsh-mcp.exe`。两个程序共用同目录的 `_internal`。
 
-如果 Windows SmartScreen 仍然提示「未知发布者」，请先核对下载文件的 SHA256 与
-`SHA256SUMS.txt` 是否一致；不一致请不要运行。
+代码签名取决于构建时是否配置证书。可通过文件属性中的「数字签名」检查。请用 `Get-FileHash -Algorithm SHA256` 核对下载文件与 `SHA256SUMS.txt`，校验不一致时请勿运行。校验文件中以 `yeccsh/` 开头的两项对应便携版解压目录中的两个程序。

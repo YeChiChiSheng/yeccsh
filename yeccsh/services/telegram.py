@@ -310,7 +310,10 @@ class TelegramService:
         path = self.session_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(encrypt_secret(value))
+        encrypted = encrypt_secret(value)
+        if self.config.section("privacy").get("require_dpapi"):
+            secret_store.require_protected(encrypted)
+        tmp.write_bytes(encrypted)
         tmp.replace(path)
         log.info("Telegram 登录凭据已保存（DPAPI 加密）")
 
@@ -607,6 +610,7 @@ class TelegramService:
         return {
             "sender": sender or chat or "Telegram",
             "chat": chat,
+            "chat_id": str(getattr(event, "chat_id", None) or getattr(message, "chat_id", "") or ""),
             "content": content,
             "type": mtype,
             "direction": "out" if getattr(event, "out", False) else "in",
@@ -668,6 +672,7 @@ class TelegramService:
         return {
             "sender": sender or chat_name,
             "chat": chat_name,
+            "chat_id": str(getattr(message, "chat_id", "") or ""),
             "content": getattr(message, "message", "") or "",
             "type": mtype,
             "direction": "out" if getattr(message, "out", False) else "in",
@@ -718,6 +723,8 @@ class TelegramService:
                         if latest is None or aware > latest:
                             latest = aware
                     record = await self._message_to_record(message, chat_name)
+                    if not record["chat_id"]:
+                        record["chat_id"] = str(getattr(dialog, "id", "") or "")
                     if self._on_message is not None:
                         self._on_message(record)
                         synced += 1

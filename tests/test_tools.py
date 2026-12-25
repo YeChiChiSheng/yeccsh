@@ -165,9 +165,10 @@ def test_list_projects(registry, config):
 
 
 def test_recent_activity(registry):
-    activity.log_activity("work", "wechat", "客户发了文件")
+    activity.log_activity("default", "wechat", "客户发了文件")
+    activity.log_activity("work", "wechat", "其他项目内容")
     ok, output = registry.call("recent_activity", {"days": 1})
-    assert ok and "客户发了文件" in output
+    assert ok and "客户发了文件" in output and "其他项目内容" not in output
 
 
 def test_recent_activity_when_empty(registry):

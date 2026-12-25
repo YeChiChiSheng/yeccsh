@@ -1,7 +1,7 @@
 # 第三方组件与许可证（THIRD-PARTY NOTICES）
 
-yeccsh 以动态链接方式使用下列第三方组件。本文件随绿色版（`dist/yeccsh/`）与
-安装包一同分发；完整许可证全文位于 `third_party/` 目录。
+yeccsh 使用下列第三方组件。本文件随绿色版（`dist/yeccsh/`）与安装包一同分发。
+许可证和版权声明位于 `third_party/` 目录。
 
 ## 运行时依赖
 
@@ -16,12 +16,22 @@ yeccsh 以动态链接方式使用下列第三方组件。本文件随绿色版�
 | Telethon | 1.45.0 | MIT | Telegram MTProto 消息同步 |
 | python-socks | 3.1.1 | Apache-2.0 | Telethon 的 SOCKS/HTTP 代理支持 |
 | PySocks | 1.7.1 | BSD | 旧版 Telethon 的代理兼容回退 |
-| pywin32 | 312 | PSF-2.0 | Windows DPAPI 加密 Telegram 登录凭据 |
+| pywin32 | 312 | PSF-2.0 | Windows DPAPI 凭据保护及 MCP 的 Windows 支持 |
+| MCP Python SDK（mcp） | 1.30.0 | MIT | MCP 客户端与本机只读服务端 |
+| HTTPX | 0.28.1 | BSD-3-Clause | 连接远程 MCP 服务器 |
+| pyzipper | 0.4.0 | MIT，另附 Python 许可 | 读写 AES 加密 ZIP 备份 |
+| PyCryptodome（pycryptodomex） | 3.24.2 | BSD-2-Clause 和公有领域 | 为 pyzipper 提供加密算法 |
 
-许可证全文：
+## 许可证文件
 
-- LGPL-3.0：`third_party/LGPL-3.0.txt`
-- MIT / BSD / Apache-2.0 / PSF-2.0：`third_party/OTHER-LICENSES.txt`
+- [LGPL-3.0](third_party/LGPL-3.0.txt) 包含 Qt 与 PySide6 适用的 LGPL 许可。
+- [其他运行时许可](third_party/OTHER-LICENSES.txt) 包括 MIT、BSD、Apache-2.0 和 PSF 许可。
+- [MCP 与备份依赖许可](third_party/MCP-BACKUP-LICENSES.txt) 汇总本机 Windows Python 3.13
+  构建环境中 MCP、HTTPX、pyzipper 及其依赖的版本、许可证与作者声明。
+  其中 pywin32 的许可已收录在上一个文件中。部分依赖可能未打入发行版，间接依赖版本随构建环境而异。
+
+certifi 的根证书包按 [Mozilla 公共许可证 2.0](https://mozilla.org/MPL/2.0/) 分发。
+其源码可从 [certifi 发布页](https://pypi.org/project/certifi/2026.7.22/#files) 下载。
 
 ## PySide6 / Qt 的 LGPL-3.0 合规说明
 

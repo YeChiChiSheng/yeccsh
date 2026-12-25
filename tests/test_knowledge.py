@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import pytest
 
 import yeccsh.paths as paths
 from yeccsh.services.knowledge import KnowledgeService, tokenize
@@ -184,6 +187,48 @@ def test_search_respects_limit(config, tmp_path):
     for i in range(6):
         kb.add_document(write_doc(tmp_path, f"f{i}.txt", "共同关键词 内容"), "default")
     assert len(kb.search("共同关键词", limit=3)) == 3
+
+
+def test_project_filter_precedes_index_read_and_limit(config, monkeypatch):
+    kb = KnowledgeService(config)
+    kb.add_text("预算 " * 20, "work")
+    selected = kb.add_text("预算", "default")
+    loaded = []
+    read_index = kb._document_text
+
+    def track(doc):
+        loaded.append(doc["id"])
+        return read_index(doc)
+
+    monkeypatch.setattr(kb, "_document_text", track)
+    hits = kb.search("预算", limit=1, project_id="default")
+    assert hits[0]["id"] == selected["id"]
+    assert loaded == [selected["id"]]
+    assert kb.search("预算", project_id="") == []
+    assert len(kb.search("预算")) == 2
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_reindex_failure_invalidates_previous_text(config, batch, missing):
+    kb = KnowledgeService(config)
+    doc = kb.add_text("过时内容")
+    assert kb.search("过时内容")
+    path = Path(doc["path"])
+    if missing:
+        path.unlink()
+    else:
+        path.write_text("", encoding="utf-8")
+    if batch:
+        assert kb.reindex_all(only_missing=False)["failed"] == 1
+    else:
+        assert not kb.reindex(doc["id"])
+    assert not kb.search("过时内容")
+    index = kb._index_path(doc["id"])
+    assert not index.exists()
+    # 模拟旧版残留索引或 Windows 文件占用导致的删除失败。
+    index.write_text("过时内容", encoding="utf-8")
+    assert not KnowledgeService(config).search("过时内容")
 
 
 # ---------------- 清单字段的信任边界（本轮补充） ----------------

@@ -39,17 +39,27 @@ DEFAULTS: dict[str, Any] = {
         "dir": "",             # 空 = 默认 %APPDATA%/yeccsh/backups
         "retention_months": 12,
         "auto_backup": True,
+        "encrypt": False,
+        "password": "",
         "include_knowledge": True,   # 备份是否包含知识库原件（文件很大时可关掉）
     },
     "privacy": {
         # 关闭后不再把消息正文写进活动日志（消息本身仍会保存到话题记录）
         "log_message_content": True,
+        "require_dpapi": False,
     },
     "chat": {
         "history_turns": 10,   # 每轮对话携带的历史轮数
         "stream": True,        # 流式输出
     },
+    "mcp": {
+        "servers": [],
+        "server_enabled": False,
+        "shared_projects": [],
+    },
     "tools": {
+        "auto_knowledge": True,
+        "all_projects": False,
         "enabled": True,       # 总开关：关掉后模型只能聊天
         "notice_shown": False,  # 是否已向用户说明过工具权限范围
         "list_dir": True,      # 只读类工具（默认开启）
@@ -168,8 +178,7 @@ class Config:
     # ---- 敏感字段的加密 / 解密 -----------------------------------------
     @staticmethod
     def _secret_entries(data: dict) -> list[tuple[tuple[str, str], dict, str]]:
-        """列出所有敏感字段：`providers[].api_key`、`telegram.api_hash` 与
-        `wechat.activation_code`。
+        """列出模型、消息平台、备份和 MCP 的敏感字段。
 
         返回 (稳定标识, 所在字典, 键名)。标识用于把「解不开的密文」和条目对上；
         用户改名/换 id 后就不再对应，按重新填写处理，不恢复旧密文。
@@ -187,6 +196,16 @@ class Config:
         if isinstance(wechat, dict):
             # 激活码套餐也算密钥：一样加密落盘，旧配置里的明文会自动迁移
             entries.append((("wechat", ""), wechat, "activation_code"))
+        backup = data.get("backup")
+        if isinstance(backup, dict):
+            entries.append((("backup", ""), backup, "password"))
+        servers = (data.get("mcp") or {}).get("servers")
+        if isinstance(servers, list):
+            for server in servers:
+                if isinstance(server, dict) and server.get("id"):
+                    ident = str(server["id"])
+                    for field in ("token", "arguments"):
+                        entries.append((("mcp_" + field, ident), server, field))
         return entries
 
     def _unseal_secrets(self, data: dict) -> bool:
@@ -209,6 +228,10 @@ class Config:
                 log.error("配置项 %s 无法解密（%s）：请在设置里重新填写", key, exc)
                 holder[key] = ""
                 self._undecryptable[ident] = value
+                if ident[0].startswith("mcp_"):
+                    # 不能用空参数或缺失的令牌启动先前授权的服务。
+                    holder["enabled"] = False
+                    holder["tools"] = []
         return pending
 
     def _sealed_payload(self) -> dict[str, Any]:
@@ -220,6 +243,9 @@ class Config:
                 continue
             if value:
                 holder[key] = secret_store.seal(value)
+                if (ident[0] == "backup" or ident[0].startswith("mcp_")
+                        or self.section("privacy").get("require_dpapi")):
+                    secret_store.require_protected(holder[key])
             elif ident in self._undecryptable:
                 # 内存是空值但盘上有解不开的密文：原样留着，别把用户密钥写丢
                 holder[key] = self._undecryptable[ident]
@@ -443,6 +469,17 @@ class Config:
     def get_projects(self) -> list[dict]:
         return self._data.get("projects", [])
 
+    def project_for_contact(self, contact: str) -> str:
+        """优先按关键词匹配。默认项目被删除后，改用第一个现存项目。"""
+        projects = self.get_projects()
+        for project in projects:
+            keywords = project.get("keywords") or [project.get("name", "")]
+            if contact and any(k and k in contact for k in keywords):
+                return project["id"]
+        if projects and not any(p.get("id") == "default" for p in projects):
+            return projects[0]["id"]
+        return "default"
+
     def add_project(self, name: str) -> dict:
         color = PROJECT_COLORS[len(self.get_projects()) % len(PROJECT_COLORS)]
         project = {"id": uuid.uuid4().hex[:8], "name": name, "color": color}
@@ -455,6 +492,10 @@ class Config:
         if len(projects) <= 1:
             return False
         self._data["projects"] = [p for p in projects if p.get("id") != project_id]
+        # 以后用旧备份补回此项目时，需要重新获得共享授权。
+        shared = self.section("mcp").get("shared_projects")
+        if isinstance(shared, list) and project_id in shared:
+            self.update_section("mcp", shared_projects=[p for p in shared if p != project_id])
         self.save()
         return True
 
@@ -477,13 +518,21 @@ class Config:
                 return s
         return None
 
-    def find_session_by_contact(self, contact: str) -> dict | None:
+    def find_session_by_contact(self, contact: str, *, source: str = "",
+                                chat_id: str = "") -> dict | None:
+        """有会话 ID 时按平台和 ID 识别，不能凭同名认领旧版的无来源记录。"""
         for s in self._data.get("sessions", []):
-            if s.get("contact") == contact:
+            if source and s.get("source") != source:
+                continue
+            if source and (chat_id or s.get("chat_id")):
+                if chat_id == s.get("chat_id"):
+                    return s
+            elif s.get("contact") == contact:
                 return s
         return None
 
-    def add_session(self, project_id: str, title: str, contact: str | None = None) -> dict:
+    def add_session(self, project_id: str, title: str, contact: str | None = None, *,
+                    source: str = "", chat_id: str = "") -> dict:
         session = {
             "id": uuid.uuid4().hex[:8],
             "project_id": project_id,
@@ -491,6 +540,10 @@ class Config:
             "contact": contact,
             "created_at": clock.now().isoformat(timespec="seconds"),
         }
+        if source:
+            session["source"] = source
+            if chat_id:
+                session["chat_id"] = chat_id
         with self._lock:
             self._data.setdefault("sessions", []).append(session)
             self.save()

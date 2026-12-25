@@ -12,7 +12,7 @@
 #
 # 代码签名是可选的：不传 -SignThumbprint / -SignPfx（或对应环境变量）就跳过。
 # 安装包（installer\yeccsh.iss → dist\yeccsh-setup-*.exe）由 CI 或你之后用 ISCC 生成，
-# 本脚本只签 dist\yeccsh\yeccsh.exe；setup exe 请在编译后用 build\sign.ps1 再签一次。
+# 本脚本签署 yeccsh.exe 和 yeccsh-mcp.exe，安装包编译后用 build\sign.ps1 再签一次。
 # 证书申请与配置见 docs\SIGNING.md。
 
 [CmdletBinding()]
@@ -100,11 +100,19 @@ Invoke-Native "PyInstaller" $Python @(
 $DistDir = Join-Path $RepoRoot "dist"
 $PortableDir = Join-Path $DistDir "yeccsh"
 $ExePath = Join-Path $PortableDir "yeccsh.exe"
-if (-not (Test-Path $ExePath)) {
-    Fail "PyInstaller 没有产出 dist\yeccsh\yeccsh.exe"
+$McpExePath = Join-Path $PortableDir "yeccsh-mcp.exe"
+foreach ($Binary in @($ExePath, $McpExePath)) {
+    if (-not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+        Fail "PyInstaller 没有产出 $Binary"
+    }
 }
 
-# --- 许可证随包分发（spec 的 datas 为空，这里补进去）---------------------
+# 即使跳过源码测试，也必须实际启动打包后的服务端，验证 stdio 和项目权限。
+Invoke-Native "验证打包后的 MCP 服务端" $Python @(
+    "-B", "-X", "utf8", "scripts\check_mcp_build.py", $McpExePath
+)
+
+# --- 许可证随包分发 -------------------------------------------------------
 Copy-Item (Join-Path $RepoRoot "LICENSE") $PortableDir -Force
 Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") $PortableDir -Force
 $ThirdPartyOut = Join-Path $PortableDir "third_party"
@@ -130,7 +138,7 @@ if ($SignThumbprint -or $SignPfx) {
         $PsExe = "powershell.exe"
     }
     $SignArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $SignScript,
-        "-Paths", $ExePath, "-Verify")
+        "-Paths", "$ExePath,$McpExePath", "-Verify")
     if ($SignPfx) {
         $SignArgs += @("-PfxPath", $SignPfx)
         if ($SignPfxPassword) {
@@ -142,13 +150,13 @@ if ($SignThumbprint -or $SignPfx) {
         $SignStatus = "已使用证书（指纹：$SignThumbprint）"
     }
 
-    Write-Host "==> 代码签名 dist\yeccsh\yeccsh.exe" -ForegroundColor Cyan
+    Write-Host "==> 代码签名 yeccsh.exe 和 yeccsh-mcp.exe" -ForegroundColor Cyan
     & $PsExe @SignArgs
     if ($LASTEXITCODE -ne 0) {
         Fail "代码签名失败（退出码 $LASTEXITCODE），详见 docs\SIGNING.md"
     }
-    if (-not (Test-Path $ExePath)) {
-        Fail "签名后 yeccsh.exe 不见了"
+    if (-not (Test-Path -LiteralPath $ExePath) -or -not (Test-Path -LiteralPath $McpExePath)) {
+        Fail "签名后缺少桌面端或 MCP 服务端"
     }
 } else {
     Write-Host "==> 未提供签名证书，跳过代码签名（见 docs\SIGNING.md）" -ForegroundColor Yellow
@@ -170,7 +178,8 @@ $SumFile = Join-Path $DistDir "SHA256SUMS.txt"
 $Sums = @()
 $Targets = @(
     @{ Path = $ZipPath; Name = (Split-Path $ZipPath -Leaf) },
-    @{ Path = $ExePath; Name = "yeccsh/yeccsh.exe" }
+    @{ Path = $ExePath; Name = "yeccsh/yeccsh.exe" },
+    @{ Path = $McpExePath; Name = "yeccsh/yeccsh-mcp.exe" }
 )
 foreach ($Target in $Targets) {
     $Hash = Get-FileHash -Path $Target.Path -Algorithm SHA256

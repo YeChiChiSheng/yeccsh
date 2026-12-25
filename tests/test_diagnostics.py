@@ -70,39 +70,48 @@ def test_config_has_no_plaintext_secrets(config, tmp_path):
     assert FAKE_KEY not in text
     assert "abcdef0123456789" not in text
     assert "+8613800138000" not in text
-    # 排障有用的字段还在
+    # 排障只需要接入类型和配置状态
     payload = json.loads(text)
-    assert payload["providers"][0]["model"] == "deepseek-chat"
-    assert payload["providers"][0]["base_url"] == "https://api.deepseek.com"
-    assert payload["providers"][0]["api_key"] == ""
-    assert payload["telegram"]["api_hash"] == ""
-    assert payload["telegram"]["phone"] == ""
-    assert payload["telegram"]["api_id"] == "123456"   # api_id 不是机密
+    assert payload["providers"] == [{"type": "openai", "has_model": True,
+                                     "has_url": True, "has_key": True}]
+    assert payload["telegram"]["enabled"] is False
+    assert not {"api_id", "api_hash", "phone", "proxy"} & payload["telegram"].keys()
     assert payload["theme"] in ("dark", "light")
 
 
-def test_config_values_are_redacted_by_text_pass(config, tmp_path):
-    """配置里的自由文本也过一遍脱敏，且结果仍是合法 JSON。"""
-    config.set("custom_note", "接口报错：api_key=abcdef123456 被拒绝")
+def test_diagnostics_excludes_personal_and_unknown_config_fields(config, tmp_path):
+    """即使字段值不符合常用密钥格式，诊断也应排除它。"""
+    config.add_session("work", "个人话题", contact="联系人昵称")
+    config.update_section("wechat", activation_code="WX-ACTIVATE-123")
+    config.update_section("tools", workdir="私人工作目录", extra="未知内部字段")
+    config.set("custom_note", "私人随笔")
+    config.set("mcp", {"servers": [{"args": ["私人参数"]}]})
+    config.set("providers", [{"name": "私人模型", "type": "私人接口",
+                              "base_url": "https://example.test/?user=私人标记"}])
     config.save()
+    _write_log("yeccsh.log", "微信激活失败 WX-ACTIVATE-123\n已发送微信消息给 联系人昵称\n")
+    _write_log("other.log", "私人日志\n")
     dest = tmp_path / "diag.zip"
     export_bundle(dest, config)
-    text = _read(dest, "config.redacted.json")
-    assert "abcdef123456" not in text
-    assert json.loads(text)["custom_note"].startswith("接口报错")
+    with zipfile.ZipFile(dest) as zf:
+        text = "\n".join(zf.read(n).decode("utf-8") for n in zf.namelist())
+    for value in ("WX-ACTIVATE-123", "个人话题", "联系人昵称", "私人", "未知内部字段",
+                  str(paths.storage_root())):
+        assert value not in text
+    payload = json.loads(_read(dest, "config.redacted.json"))
+    assert not {"sessions", "projects", "mcp", "custom_note"} & payload.keys()
+    assert payload["tools"]["enabled"] is True
+    assert config.section("wechat")["activation_code"] == "WX-ACTIVATE-123"
 
 
-def test_json_fallback_when_text_pass_breaks_json(config, tmp_path, monkeypatch):
-    """整段脱敏万一吃掉引号，也要退回逐值脱敏，保证 JSON 仍可解析。"""
-    real = diagnostics.redact_secrets
-    monkeypatch.setattr(
-        diagnostics, "redact_secrets",
-        lambda text: real(text).replace('"theme"', "theme"),
-    )
+def test_diagnostic_config_excludes_unexpected_values_in_allowed_fields(config, tmp_path):
+    config.set("theme", "私人主题")
+    config.update_section("chat", history_turns={"title": "个人字段"})
     dest = tmp_path / "diag.zip"
     export_bundle(dest, config)
     payload = json.loads(_read(dest, "config.redacted.json"))
-    assert payload["theme"] in ("dark", "light")
+    assert payload["theme"] == "unknown"
+    assert "history_turns" not in payload["chat"]
     assert payload["providers"] == []
 
 

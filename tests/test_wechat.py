@@ -36,6 +36,20 @@ def test_project_for_contact_by_keyword(config):
     assert svc.project_for_contact("甲方李四") == "work"
     assert svc.project_for_contact("老王") == "default"
     assert svc.project_for_contact("") == "default"
+    config.remove_project("default")
+    assert svc.project_for_contact("老王") == "work"
+    assert svc.project_for_contact("") == "work"
+
+
+def test_listen_callback_preserves_chat_id(config):
+    from types import SimpleNamespace
+
+    svc = WeChatService(config)
+    received = []
+    svc._on_message = received.append
+    svc._listen_callback(FakeMessage("新消息"), SimpleNamespace(who="群", chat_id="wx-group"))
+    assert received[0]["chat_id"] == "wx-group"
+    assert received[0]["chat"] == "群"
 
 
 def test_content_kind_detection(config):
